@@ -112,6 +112,8 @@ def process_observation(
         elif snapshot.is_present and outage is not None:
             storage.end_outage(sample_ts, snapshot.soc)
 
+        if transition or gap or was_offline or storage.get_value("grid_since") is None:
+            storage.set_value("grid_since", sample_ts)
         if transition is None:
             storage.set_last_present(snapshot.is_present)
         else:

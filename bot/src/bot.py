@@ -9,7 +9,7 @@ from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup, Update
-from telegram.error import Forbidden, RetryAfter
+from telegram.error import BadRequest, Forbidden, RetryAfter, TelegramError
 from telegram.ext import (
     Application,
     ApplicationBuilder,
@@ -20,7 +20,8 @@ from telegram.ext import (
     filters,
 )
 
-from billing import costs
+import panel
+from billing import costs, integrate
 from config import Config, load_config
 from charts import PERIODS, render_chart
 from detector import battery_direction
@@ -89,6 +90,7 @@ def _storage(context: ContextTypes.DEFAULT_TYPE):
 # Підписи кнопок постійної (reply) клавіатури — вони ж надходять як текст від користувача.
 BTN_COST = "💰 Витрати"
 BTN_REPORT = "📋 Звіти"
+BTN_PANEL = "🏠 Панель"
 BTN_REFRESH = "🔄 Оновити"
 BTN_STATUS = "🔌 Стан"
 BTN_BATTERY = "🔋 Батарея"
@@ -103,7 +105,7 @@ BTN_UNSUBSCRIBE = "🔕 Відписатись"
 def _menu_kb(subscribed: bool) -> ReplyKeyboardMarkup:
     toggle = BTN_UNSUBSCRIBE if subscribed else BTN_SUBSCRIBE
     return ReplyKeyboardMarkup(
-        [[BTN_STATUS, BTN_REFRESH], [BTN_BATTERY, BTN_STATS],
+        [[BTN_PANEL], [BTN_STATUS, BTN_REFRESH], [BTN_BATTERY, BTN_STATS],
          [BTN_CHARTS, BTN_REPORT], [BTN_OUTAGES, BTN_HISTORY], [BTN_COST, toggle]],
         resize_keyboard=True,
         is_persistent=True,
@@ -321,11 +323,17 @@ class SnapshotCache:
     def __init__(self, source):
         self.source = source
         self.last = None
+        self.failed = False
         self.expires = 0
         self.task = None
 
     async def _fetch(self):
-        snapshot = await self.source.get_snapshot()
+        try:
+            snapshot = await self.source.get_snapshot()
+        except Exception:
+            self.failed = True
+            raise
+        self.failed = False
         self.last = snapshot
         self.expires = time.monotonic() + 20
         return snapshot
@@ -454,6 +462,163 @@ def report_keyboard(db, chat):
     ])
 
 
+def _observed_duration(db, s):
+    since = db.get_value("grid_since")
+    if (not since or not s.grid_known or db.get_last_present() != s.is_present
+            or not is_fresh(s.timestamp, _utc_now(), cfg.stale_after_minutes)
+            or db.get_value("last_processed_at") != str(int(s.timestamp.timestamp()))):
+        return ""
+    duration = int(s.timestamp.timestamp()) - int(since)
+    if duration <= 0:
+        return ""
+    return f"\nБез зміни за вимірами · {format_duration(duration)}"
+
+
+def _panel_energy(db, s, now):
+    today = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    values = []
+    for start, measured in ((today, s.load_energy_today), (today.replace(day=1), s.load_energy_month)):
+        if measured is not None and s.timestamp and s.timestamp.tzinfo and s.timestamp >= start:
+            values.append(_fmt_energy(measured))
+            continue
+        a, b = int(start.timestamp()), int(now.timestamp())
+        rows = db.telemetry_between(a - cfg.stale_after_minutes * 60, b)
+        day, night, seconds = integrate([(r[0], r[2]) for r in rows], a, b, cfg, TZ)
+        values.append(f"≈ {_fmt_energy(day + night)} ({seconds/(b-a):.0%})" if seconds else "—")
+    return f"Сьогодні {values[0]} · місяць {values[1]}"
+
+
+def _panel_content(db, chat):
+    source = _cache()
+    s = source.last
+    if panel.active(db, chat, "settings"):
+        text = ("⚙️ Сповіщення для цього чату\n"
+                "Натисніть категорію, щоб змінити її стан. ✅ означає увімкнено."
+                "\nЗміни стосуються нових подій. Для підписки введіть /start.")
+    elif s is None:
+        status = "⚠️ Джерело недоступне. Натисніть «Оновити»." if source.failed else "Очікуємо на дані інвертора."
+        text = f"🏠 Енергомоніторинг\n{status}"
+    else:
+        warning = "⚠️ Останній запит не вдався. Показано кеш.\n" if source.failed else ""
+        direction = {"charging": "Заряджання", "discharging": "Розряджання",
+                     "idle": "Очікування", "unknown": "Потужність"}[battery_direction(s.batt_power)]
+        power = _fmt_power(abs(s.batt_power) if s.batt_power is not None else None)
+        projection = "" if source.failed else _projection(db, s)
+        now = _utc_now().astimezone(TZ)
+        bill = costs(db, cfg, now, compact=True)
+        origin = "Modbus TCP" if s.source == "modbus" else "FSolar"
+        text = (
+            f"🏠 Енергомоніторинг · {origin}\n{warning}{_fmt_status(s)}{_observed_duration(db, s)}\n"
+            f"{_soc_bar(s.soc)}\n{direction} · {power}{projection}\n\n"
+            f"🏡 Навантаження · {_fmt_power(s.load_power)}\n"
+            f"{_panel_energy(db, s, now)}\n"
+            f"Імпорт · {_fmt_power(s.grid_import_w)}\n\n💰 {bill}"
+        )
+    return dict(text=text, reply_markup=panel.keyboard(db, chat))
+
+
+async def _edit_panel(context, db, chat, message_id, *, automatic=False):
+    contents = _panel_content(db, chat)
+    previous = context.application.bot_data.setdefault("last_panels", {})
+    if automatic and previous.get(chat) == (message_id, contents):
+        return True
+    try:
+        await context.bot.edit_message_text(chat_id=chat, message_id=message_id, **contents)
+    except BadRequest as exc:
+        reason = str(exc).lower()
+        if "message is not modified" in reason:
+            previous[chat] = (message_id, contents)
+            return True
+        if "message to edit not found" not in reason and "message can't be edited" not in reason:
+            raise
+        if db.get_value(f"panel_{chat}") == str(message_id):
+            db.set_value(f"panel_{chat}", "")
+            db.set_value(f"auto_{chat}", 0)
+        return False
+    previous[chat] = (message_id, contents)
+    return True
+
+
+async def _open_panel(update, context, settings):
+    if not _allowed(update):
+        return
+    db = _storage(context)
+    chat = update.effective_chat.id
+    if not settings:
+        try:
+            await _cache().read()
+        except Exception as exc:
+            log.warning("panel read failed: %s", type(exc).__name__)
+    db.set_value(f"settings_{chat}", int(settings))
+    previous = db.get_value(f"panel_{chat}")
+    if previous and await _edit_panel(context, db, chat, int(previous)):
+        return
+    sent = await update.message.reply_text(**_panel_content(db, chat))
+    db.set_value(f"panel_{chat}", sent.message_id)
+
+
+async def cmd_dashboard(update, context):
+    await _open_panel(update, context, False)
+
+
+async def cmd_settings(update, context):
+    await _open_panel(update, context, True)
+
+
+async def on_panel(update, context):
+    query = update.callback_query
+    if not _allowed(update) or not query.message:
+        await query.answer()
+        return
+    db = _storage(context)
+    chat = update.effective_chat.id
+    mid = query.message.message_id
+    if db.get_value(f"panel_{chat}") != str(mid):
+        await query.answer("Відкрийте актуальну панель через /dashboard")
+        return
+    action = query.data.split(":")[1]
+    if (action in panel.CATEGORIES or action == "auto") and chat not in db.subscribers():
+        await query.answer("Спочатку підпишіться через /start", show_alert=True)
+        return
+    await query.answer()
+    send = query.message.reply_text
+    if action == "charts":
+        return await _send_charts(query.message, db)
+    if action == "battery":
+        return await _send_snapshot(send, _fmt_battery, db)
+    if action == "cost":
+        return await send(costs(db, cfg, _utc_now().astimezone(TZ)))
+    if action == "report":
+        return await send(report(db, _utc_now().astimezone(TZ), "day", cfg.stale_after_minutes * 60),
+                          reply_markup=report_keyboard(db, chat))
+    if action in panel.CATEGORIES or action == "auto":
+        panel.toggle(db, chat, action)
+    elif action in ("settings", "back"):
+        db.set_value(f"settings_{chat}", int(action == "settings"))
+    if action in ("refresh", "back"):
+        try:
+            await _cache().read(force=action == "refresh")
+        except Exception as exc:
+            log.warning("panel refresh failed: %s", type(exc).__name__)
+    await _edit_panel(context, db, chat, mid)
+
+
+async def panel_job(context):
+    db = _storage(context)
+    for chat in db.subscribers():
+        if chat not in cfg.allowed_chat_ids or not panel.active(db, chat, "auto"):
+            continue
+        mid = db.get_value(f"panel_{chat}")
+        if not mid or panel.active(db, chat, "settings"):
+            continue
+        try:
+            await _edit_panel(context, db, chat, int(mid), automatic=True)
+        except Forbidden:
+            db.remove_subscriber(chat)
+        except TelegramError as exc:
+            log.warning("panel edit failed: %s", type(exc).__name__)
+
+
 async def cmd_cost(update, context):
     if _allowed(update):
         await update.message.reply_text(costs(_storage(context), cfg, _utc_now().astimezone(TZ)))
@@ -528,7 +693,9 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     chat_id = update.effective_chat.id
     text = update.message.text
 
-    if text == BTN_COST:
+    if text == BTN_PANEL:
+        await cmd_dashboard(update, context)
+    elif text == BTN_COST:
         await cmd_cost(update, context)
     elif text == BTN_REPORT:
         await cmd_report(update, context)
@@ -665,6 +832,11 @@ def main() -> None:
         app.bot_data["dashboard"] = start_dashboard(cfg, TZ)
 
     app.add_handler(CommandHandler("start", cmd_start))
+    app.add_handler(CommandHandler("dashboard", cmd_dashboard))
+    app.add_handler(CommandHandler("settings", cmd_settings))
+    app.add_handler(CallbackQueryHandler(
+        on_panel, pattern=r"^panel:(refresh|auto|settings|back|charts|battery|cost|report|grid|connection|alerts|reports|soc)$"
+    ))
     app.add_handler(CommandHandler("menu", cmd_menu))
     app.add_handler(CommandHandler("refresh", cmd_refresh))
     app.add_handler(CommandHandler("status", cmd_status))
@@ -686,6 +858,7 @@ def main() -> None:
         first=timedelta(seconds=15),
         name="telemetry-poll",
     )
+    app.job_queue.run_repeating(panel_job, interval=60, first=30, name="telegram-panels")
     app.job_queue.run_repeating(report_job, interval=60, first=20, name="reports")
     app.job_queue.run_repeating(
         health_job, interval=60, first=60, name="telemetry-health",

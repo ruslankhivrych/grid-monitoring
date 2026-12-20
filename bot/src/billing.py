@@ -20,7 +20,7 @@ def integrate(rows, start, end, cfg, zone):
     return *energy, covered
 
 
-def costs(db, cfg, now):
+def costs(db, cfg, now, compact=False):
     if cfg.day_rate is None:
         return "Вкажіть DAY_RATE у грн/кВт·год у .env для розрахунку вартості."
     start = int(now.replace(day=1, hour=0, minute=0, second=0, microsecond=0).timestamp())
@@ -30,6 +30,13 @@ def costs(db, cfg, now):
     if not covered:
         return "Бракує вимірів імпорту з мережі для оцінки вартості."
     total = day * cfg.day_rate + night * cfg.night_rate
+    if compact:
+        today = int(now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
+        d, n, seconds = integrate(rows, today, end, cfg, now.tzinfo)
+        daily = (f"≈ {d*cfg.day_rate+n*cfg.night_rate:.2f} грн ({seconds/(end-today):.0%})"
+                 if seconds else "—")
+        return (f"Сьогодні {daily}\nЗа місяць ≈ {total:.2f} грн ({covered/(end-start):.0%})"
+                "\nУ дужках — покриття вимірами.")
     return (
         f"Витрати за {now:%m.%Y} · ≈ {total:.2f} грн\n"
         f"День · {day:.2f} кВт·год × {cfg.day_rate:g} грн\n"

@@ -330,7 +330,7 @@ def test_access_uses_all_configured_chat_ids(monkeypatch, chat_id, expected):
     assert bot_module._allowed(_update(chat_id)) is expected
 
 
-@pytest.mark.parametrize('handler', ['cmd_cost', 'cmd_report', 'cmd_refresh', 'cmd_menu', 'cmd_status', 'cmd_battery', 'cmd_stats', 'cmd_history', 'cmd_outages', 'cmd_charts', 'on_text'])
+@pytest.mark.parametrize('handler', ['cmd_dashboard', 'cmd_settings', 'cmd_cost', 'cmd_report', 'cmd_refresh', 'cmd_menu', 'cmd_status', 'cmd_battery', 'cmd_stats', 'cmd_history', 'cmd_outages', 'cmd_charts', 'on_text'])
 @pytest.mark.parametrize('allowed_ids,chat_id,expected', [({123, 456}, 456, True), ({123, 456}, 789, False), (set(), 123, False)])
 def test_commands_and_menu_respect_allowlist(monkeypatch, handler, allowed_ids, chat_id, expected):
     monkeypatch.setattr(bot_module, 'cfg', replace(bot_module.cfg, allowed_chat_ids=frozenset(allowed_ids)))
@@ -564,4 +564,141 @@ def test_report_buttons(chat, enabled):
     query.data = "report:off"
     asyncio.run(bot_module.on_report(update, context))
     assert db.get_value(f"reports_{chat}") != "1"
+    db.close()
+
+
+def panel_update(chat=123, action="auto", mid=81):
+    update = _update(chat)
+    update.message.message_id = mid
+    update.message.reply_text.return_value = SimpleNamespace(message_id=mid)
+    update.callback_query = SimpleNamespace(answer=AsyncMock(), data="panel:" + action,
+                                            message=update.message)
+    return update
+
+
+def test_panel_reuses_message_and_persists(tmp_path, monkeypatch):
+    path = str(tmp_path / "panel.db")
+    db = Storage(path)
+    db.add_subscriber(123)
+    s = parse_snapshot({"dataTime": int(datetime.now().timestamp()*1000), "acRInVolt": 230,
+                        "emsSoc": 74, "totalConsumPower": 480, "eLoadToday": 5.25})
+    api = AsyncMock(return_value=s)
+    monkeypatch.setattr(bot_module, "client", SimpleNamespace(get_snapshot=api))
+    telegram = SimpleNamespace(edit_message_text=AsyncMock())
+    ctx = _context(db, telegram)
+    update = panel_update()
+    asyncio.run(bot_module.cmd_dashboard(update, ctx))
+    text = update.message.reply_text.await_args.kwargs["text"]
+    assert "74%" in text and "480 Вт" in text and "5.25 кВт" in text
+    asyncio.run(bot_module.on_panel(update, ctx))
+    assert db.get_value("auto_123") == "1"
+    assert telegram.edit_message_text.await_args.kwargs["message_id"] == 81
+    db.close()
+    db = Storage(path)
+    ctx = _context(db, telegram)
+    asyncio.run(bot_module.panel_job(ctx))
+    asyncio.run(bot_module.panel_job(ctx))
+    assert telegram.edit_message_text.await_count == 2
+    assert api.await_count == 1
+    asyncio.run(bot_module.on_panel(panel_update(action="refresh"), ctx))
+    assert api.await_count == 2
+    asyncio.run(bot_module.on_panel(update, ctx))
+    assert db.get_value("auto_123") == "0"
+    asyncio.run(bot_module.cmd_dashboard(update, ctx))
+    assert update.message.reply_text.await_count == 1
+    db.close()
+
+
+@pytest.mark.parametrize("action,label", [("soc", "battery"), ("grid", "grid"),
+                                           ("connection", "connection"), ("alerts", "alerts")])
+def test_panel_notification_filters(action, label):
+    db = Storage(":memory:")
+    for chat in (123, 456):
+        db.add_subscriber(chat)
+    ctx = _context(db, SimpleNamespace(edit_message_text=AsyncMock()))
+    update = panel_update(action=action)
+    asyncio.run(bot_module.cmd_settings(update, ctx))
+    asyncio.run(bot_module.on_panel(update, ctx))
+    db.record_battery_state(50, ["battery"])
+    db.record_transition(False, "gridLost", 50, datetime.now(timezone.utc), "grid")
+    db.queue_messages(["connection"])
+    db.queue_messages(["alerts"], "alerts")
+    pending = db.pending_notifications()
+    assert [r[1] for r in pending if r[2] == label] == [456]
+    assert len(pending) == 7 and not db.get_last_present()
+    asyncio.run(bot_module.on_panel(update, ctx))
+    assert db.enabled(123, label)
+    db.close()
+
+
+@pytest.mark.parametrize("chat,mid", [(789, 81), (123, 80)])
+def test_invalid_panel_callback(chat, mid):
+    db = Storage(":memory:")
+    db.add_subscriber(chat)
+    db.set_value(f"panel_{chat}", 81)
+    update = panel_update(chat=chat, mid=mid)
+    asyncio.run(bot_module.on_panel(update, _context(db, None)))
+    update.callback_query.answer.assert_awaited_once()
+    assert db.get_value(f"auto_{chat}") is None
+    db.close()
+
+
+def test_missing_panel_stops_without_resending():
+    db = Storage(":memory:")
+    db.add_subscriber(123)
+    db.set_value("panel_123", 81)
+    db.set_value("auto_123", 1)
+    telegram = SimpleNamespace(edit_message_text=AsyncMock(
+        side_effect=bot_module.BadRequest("Message to edit not found")))
+    asyncio.run(bot_module.panel_job(_context(db, telegram)))
+    assert db.get_value("auto_123") == "0" and not db.get_value("panel_123")
+    assert db.subscribers() == [123]
+    db.close()
+
+
+def test_panel_costs_and_local_energy(monkeypatch):
+    db = Storage(":memory:")
+    now = datetime(2026, 9, 4, 14, tzinfo=timezone.utc)
+    ts = int(now.timestamp())
+    monkeypatch.setattr(bot_module, "_utc_now", lambda: now)
+    monkeypatch.setattr(bot_module, "cfg", replace(bot_module.cfg, day_rate=4, night_rate=2))
+    for minute in [15, 0]:
+        s = parse_snapshot({"dataTime": (ts-minute*60)*1000, "acRInVolt": 230, "totalConsumPower": 2000})
+        s.grid_import_w = 1000
+        bot_module._process_observation(db, s)
+    update = panel_update()
+    monkeypatch.setattr(bot_module, "client", FakeFSolarClient(s))
+    asyncio.run(bot_module.cmd_dashboard(update, _context(db, None)))
+    text = update.message.reply_text.await_args.kwargs["text"]
+    assert text.count("1.00 грн") == 2 and "0.50 кВт·год" in text and "15 хв" in text
+    db.close()
+
+
+@pytest.mark.parametrize("action", ["charts", "battery", "report", "cost"])
+def test_panel_details_keep_main_message(action, monkeypatch):
+    db = Storage(":memory:")
+    db.set_value("panel_123", 81)
+    update = panel_update(action=action)
+    monkeypatch.setattr(bot_module, "client", FakeFSolarClient(parse_snapshot({"emsSoc": 42})))
+    asyncio.run(bot_module.on_panel(update, _context(db, None)))
+    update.message.reply_text.assert_awaited_once()
+    assert db.get_value("panel_123") == "81"
+    db.close()
+
+
+def test_panel_failure_and_unsubscribe(monkeypatch):
+    db = Storage(":memory:")
+    db.add_subscriber(123)
+    update = panel_update(action="refresh")
+    telegram = SimpleNamespace(edit_message_text=AsyncMock())
+    ctx = _context(db, telegram)
+    api = AsyncMock(side_effect=[parse_snapshot({"emsSoc": 42}), RuntimeError("secret")])
+    monkeypatch.setattr(bot_module, "client", SimpleNamespace(get_snapshot=api))
+    asyncio.run(bot_module.cmd_dashboard(update, ctx))
+    asyncio.run(bot_module.on_panel(update, ctx))
+    text = telegram.edit_message_text.await_args.kwargs["text"]
+    assert "кеш" in text and "42%" in text and "secret" not in text
+    asyncio.run(bot_module.on_panel(panel_update(action="auto"), ctx))
+    asyncio.run(bot_module.cmd_stop(update, ctx))
+    assert not db.get_value("panel_123") and not db.get_value("auto_123")
     db.close()

@@ -120,11 +120,15 @@ class Storage:
         )
         self._commit()
 
-    def queue_messages(self, messages: list[str]) -> None:
+    def enabled(self, chat, category):
+        return self.get_value(f"notify_{chat}_{category}") != "0"
+
+    def queue_messages(self, messages: list[str], category="connection") -> None:
         with self.transaction():
             self._db.executemany(
                 "INSERT INTO pending_notifications(chat_id,text) VALUES(?,?)",
-                ((chat_id, message) for message in messages for chat_id in self.subscribers()),
+                ((chat_id, message) for message in messages for chat_id in self.subscribers()
+                 if self.enabled(chat_id, category)),
             )
 
     def add_telemetry(self, ts, soc, load_power, present, snapshot=None) -> None:
@@ -251,15 +255,7 @@ class Storage:
                 "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                 (str(soc),),
             )
-            subscribers = self.subscribers()
-            self._db.executemany(
-                "INSERT INTO pending_notifications(chat_id, text) VALUES(?, ?)",
-                (
-                    (chat_id, message)
-                    for message in messages
-                    for chat_id in subscribers
-                ),
-            )
+            self.queue_messages(messages, "battery")
 
     def record_transition(
         self,
@@ -271,7 +267,6 @@ class Storage:
     ) -> None:
         """Атомарно зберігає стан, подію та чергу повідомлень для підписників."""
         ts = when.isoformat(timespec="seconds")
-        subscribers = self.subscribers()
         with self.transaction():
             self._db.execute(
                 "INSERT INTO kv(key, value) VALUES('last_present', ?) "
@@ -282,10 +277,7 @@ class Storage:
                 "INSERT INTO events(type, ts, soc) VALUES(?, ?, ?)",
                 (event_type, ts, soc),
             )
-            self._db.executemany(
-                "INSERT INTO pending_notifications(chat_id, text) VALUES(?, ?)",
-                ((chat_id, message) for chat_id in subscribers),
-            )
+            self.queue_messages([message], "grid")
 
     # --- підписники ---
 
@@ -295,7 +287,9 @@ class Storage:
 
     def remove_subscriber(self, chat_id: int) -> None:
         with self.transaction():
-            self._db.execute("DELETE FROM kv WHERE key=?", (f"reports_{chat_id}",))
+            self._db.execute("DELETE FROM kv WHERE key IN (?,?,?,?)",
+                             (f"reports_{chat_id}", f"panel_{chat_id}",
+                              f"auto_{chat_id}", f"settings_{chat_id}"))
             self._db.execute("DELETE FROM subscribers WHERE chat_id=?", (chat_id,))
             self._db.execute("DELETE FROM pending_notifications WHERE chat_id=?", (chat_id,))
 

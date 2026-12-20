@@ -93,4 +93,4 @@ def check_alerts(db, s, ts, limits, max_gap, gap):
                     for a, b in zip(rows, rows[1:]))
         alert("switches", count >= limits.switches, f"⚠️ Нестабільна мережа · {count} відключень за 10 хв")
     if messages:
-        db.queue_messages(messages)
+        db.queue_messages(messages, "alerts")
