@@ -280,6 +280,13 @@ batt_power (Вт, плюс при заряді), load_power (Вт), grid_import_
 NIGHT_RATE у грн/кВт·год. Нічний інтервал за замовчуванням з 23:00 до
 07:00, змінюється цілими годинами NIGHT_START і NIGHT_END.
 
+Для Київської області стандартна побутова ставка до 30.04.2027 становить
+4,32 грн/кВт·год ([рішення Уряду](https://www.kmu.gov.ua/news/taryfy-na-elektroenerhiiu-dlia-naselennia-zalyshatsia-nezminnymy-rishennia-uriadu)).
+За однозонного обліку залиште NIGHT_RATE порожнім. За активного
+[двозонного обліку](https://www.dtek-krem.com.ua/ua/light_of_gratitude)
+задайте NIGHT_RATE=2.16, NIGHT_START=23, NIGHT_END=7.
+Приклад не враховує пільг та ступінчастих тарифів. Ставки оновлюються вручну.
+
 Для FSolar задайте FSOLAR_IMPORT_W_FIELD як точну назву числового поля
 верхнього рівня з потужністю імпорту у ватах. Для Modbus задайте
 grid_import_w. Негативні значення вважаються експортом і не оплачуються.

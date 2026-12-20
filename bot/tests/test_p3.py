@@ -202,3 +202,10 @@ def test_standalone_end_to_end(cfg, monkeypatch):
             finally:
                 process.terminate()
         thread.join(2)
+
+
+def test_single_zone_uses_day_rate_at_night(cfg, monkeypatch):
+    monkeypatch.setenv("DAY_RATE", "4.32")
+    monkeypatch.setenv("NIGHT_RATE", "")
+    settings = load_config()
+    assert settings.day_rate == settings.night_rate == 4.32
