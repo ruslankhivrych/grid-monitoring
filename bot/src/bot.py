@@ -26,6 +26,7 @@ from detector import battery_direction
 from fsolar import FSolarClient, Snapshot
 from insights import forecast
 from monitoring import format_duration, is_fresh, process_observation
+from reports import report, queue_reports
 from storage import Outage, Storage
 
 logging.basicConfig(
@@ -80,6 +81,7 @@ def _storage(context: ContextTypes.DEFAULT_TYPE):
 
 
 # Підписи кнопок постійної (reply) клавіатури — вони ж надходять як текст від користувача.
+BTN_REPORT = "📋 Звіти"
 BTN_REFRESH = "🔄 Оновити"
 BTN_STATUS = "🔌 Стан"
 BTN_BATTERY = "🔋 Батарея"
@@ -94,7 +96,8 @@ BTN_UNSUBSCRIBE = "🔕 Відписатись"
 def _menu_kb(subscribed: bool) -> ReplyKeyboardMarkup:
     toggle = BTN_UNSUBSCRIBE if subscribed else BTN_SUBSCRIBE
     return ReplyKeyboardMarkup(
-        [[BTN_STATUS, BTN_BATTERY], [BTN_STATS, BTN_HISTORY], [BTN_OUTAGES, BTN_CHARTS], [BTN_REFRESH, toggle]],
+        [[BTN_STATUS, BTN_REFRESH], [BTN_BATTERY, BTN_STATS],
+         [BTN_CHARTS, BTN_REPORT], [BTN_OUTAGES, BTN_HISTORY], [toggle]],
         resize_keyboard=True,
         is_persistent=True,
     )
@@ -235,7 +238,7 @@ async def _send_charts(message, storage: Storage, period: str = "day") -> None:
         return
     end = _utc_now()
     start = end - timedelta(days=PERIODS[period][0])
-    rows = storage.telemetry_between(int(start.timestamp()), int(end.timestamp()))
+    rows = storage.chart_rows(int(start.timestamp()), int(end.timestamp()))
     if not rows:
         await message.reply_text(
             "📈 За цей період ще немає записаних показників. Історія накопичується "
@@ -434,6 +437,53 @@ async def cmd_outages(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         await update.message.reply_text(_fmt_outages(_storage(context)))
 
 
+def report_keyboard(db, chat):
+    enabled = db.get_value(f"reports_{chat}") == "1"
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton(label, callback_data="report:" + key)
+         for key, label in (("day", "Вчора"), ("week", "Тиждень"), ("month", "Місяць"))],
+        [InlineKeyboardButton("Вимкнути розсилку" if enabled else "Увімкнути розсилку о 08:00",
+                              callback_data="report:off" if enabled else "report:on")],
+    ])
+
+
+async def cmd_report(update, context):
+    if not _allowed(update):
+        return
+    db = _storage(context)
+    args = getattr(context, "args", None)
+    period = args[0] if args and args[0] in PERIODS else "day"
+    text = report(db, _utc_now().astimezone(TZ), period, cfg.stale_after_minutes * 60)
+    await update.message.reply_text(text, reply_markup=report_keyboard(db, update.effective_chat.id))
+
+
+async def on_report(update, context):
+    query = update.callback_query
+    if not _allowed(update) or not query.message:
+        await query.answer()
+        return
+    db = _storage(context)
+    chat = update.effective_chat.id
+    action = query.data.split(":")[1]
+    if action in ("on", "off"):
+        if chat not in db.subscribers():
+            await query.answer("Спочатку підпишіться через /start", show_alert=True)
+            return
+        db.set_value(f"reports_{chat}", int(action == "on"))
+        await query.answer("Налаштування збережено")
+        await query.edit_message_reply_markup(reply_markup=report_keyboard(db, chat))
+    else:
+        await query.answer()
+        text = report(db, _utc_now().astimezone(TZ), action, cfg.stale_after_minutes * 60)
+        if query.message.text != text:
+            await query.edit_message_text(text, reply_markup=report_keyboard(db, chat))
+
+
+async def report_job(context):
+    queue_reports(_storage(context), _utc_now().astimezone(TZ),
+                  cfg.stale_after_minutes * 60, cfg.allowed_chat_ids)
+
+
 async def cmd_charts(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if _allowed(update):
         period = context.args[0].lower() if context.args else "day"
@@ -466,7 +516,9 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     chat_id = update.effective_chat.id
     text = update.message.text
 
-    if text == BTN_REFRESH:
+    if text == BTN_REPORT:
+        await cmd_report(update, context)
+    elif text == BTN_REFRESH:
         await cmd_refresh(update, context)
     elif text == BTN_STATUS:
         await _send_snapshot(update.message.reply_text, _fmt_status)
@@ -576,6 +628,8 @@ def main() -> None:
     app.add_handler(CommandHandler("stats", cmd_stats))
     app.add_handler(CommandHandler("history", cmd_history))
     app.add_handler(CommandHandler("outages", cmd_outages))
+    app.add_handler(CommandHandler("report", cmd_report))
+    app.add_handler(CallbackQueryHandler(on_report, pattern=r"^report:(day|week|month|on|off)$"))
     app.add_handler(CommandHandler("charts", cmd_charts))
     app.add_handler(CommandHandler("stop", cmd_stop))
     app.add_handler(CallbackQueryHandler(on_chart_period, pattern=r"^charts:(day|week|month)$"))
@@ -587,6 +641,7 @@ def main() -> None:
         first=timedelta(seconds=15),
         name="fsolar-poll",
     )
+    app.job_queue.run_repeating(report_job, interval=60, first=20, name="reports")
     app.job_queue.run_repeating(
         health_job, interval=60, first=60, name="telemetry-health",
     )

@@ -340,3 +340,28 @@ def test_grid_flapping_and_load_gap(storage):
     ingest(storage, sample(30), limits)
     ingest(storage, sample(31, present=False), limits)
     assert sum("Нестабільна" in r[2] for r in storage.pending_notifications()) == 1
+
+
+def test_report_schedule_and_unsubscribe(storage):
+    from reports import queue_reports
+    now = datetime(2026, 6, 1, 8, tzinfo=KYIV)
+    storage.add_subscriber(456)
+    storage.set_value("reports_123", 1)
+    queue_reports(storage, now - timedelta(minutes=1), 900, {123, 456})
+    assert not storage.pending_notifications()
+    for _ in range(2):
+        queue_reports(storage, now, 900, {123, 456})
+    assert [r[1] for r in storage.pending_notifications()] == [123] * 3
+    storage.remove_subscriber(123)
+    assert not storage.get_value("reports_123")
+
+
+def test_report_dst_and_gap(storage):
+    from reports import report, bounds
+    now = datetime(2026, 3, 30, 9, tzinfo=KYIV)
+    start, end = bounds(now, "day")
+    assert end.timestamp() - start.timestamp() == 23 * 3600
+    for i in [0, 1, 10, 11]:
+        storage.add_telemetry(int(start.timestamp()) + 900*i, 80, 1000, True)
+    text = report(storage, now, "day", 900)
+    assert "0.50 кВт·год" in text and "2.2%" in text

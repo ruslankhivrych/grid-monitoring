@@ -145,6 +145,17 @@ class Storage:
             "WHERE ts >= ? AND ts <= ? ORDER BY ts", (start, end),
         ).fetchall()
 
+    def chart_rows(self, start, end):
+        return self._db.execute(
+            "SELECT ts,soc,load_power,grid_present,voltage,batt_power FROM telemetry "
+            "WHERE ts BETWEEN ? AND ? ORDER BY ts", (start, end),
+        ).fetchall()
+
+    def queue_for_chat(self, chat, message):
+        self._db.execute("INSERT INTO pending_notifications(chat_id,text) VALUES(?,?)",
+                         (chat, message))
+        self._commit()
+
     def open_outage(self) -> Outage | None:
         row = self._db.execute(
             "SELECT id,started_at,ended_at,start_soc,end_soc,start_known,has_gaps "
@@ -265,6 +276,7 @@ class Storage:
 
     def remove_subscriber(self, chat_id: int) -> None:
         with self.transaction():
+            self._db.execute("DELETE FROM kv WHERE key=?", (f"reports_{chat_id}",))
             self._db.execute("DELETE FROM subscribers WHERE chat_id=?", (chat_id,))
             self._db.execute("DELETE FROM pending_notifications WHERE chat_id=?", (chat_id,))
 

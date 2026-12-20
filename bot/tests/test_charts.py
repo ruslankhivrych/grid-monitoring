@@ -32,3 +32,14 @@ def test_chart_is_valid_png_with_single_point_and_missing_power(period, days):
         with Image.open(image) as png:
             assert png.size == (1540, 980)
             png.verify()
+
+
+def test_extended_chart_with_outage_and_migrated_data():
+    end = datetime(2026, 9, 5, 12, 0, tzinfo=timezone.utc)
+    ts = int(end.timestamp())
+    rows = [(ts-900, 90, 500, 1, None, None), (ts-600, 89, 500, 0, 0, -550),
+            (ts-300, 88, 700, 0, 0, -750), (ts, 89, 500, 1, 230, 300)]
+    with render_chart(rows, end-timedelta(days=1), end, timezone.utc, "day") as image:
+        with Image.open(image) as png:
+            assert png.size == (1540, 1540)
+            png.verify()

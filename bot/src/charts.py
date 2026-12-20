@@ -35,21 +35,35 @@ def render_chart(
     period: str, *, gap_seconds: int = 900,
 ) -> BytesIO:
     with _render_lock:
-        figure = Figure(figsize=(11, 7), dpi=140, facecolor="#f4f7fb")
+        extended = bool(rows and len(rows[0]) >= 6)
+        figure = Figure(figsize=(11, 11 if extended else 7), dpi=140, facecolor="#f4f7fb")
         FigureCanvasAgg(figure)
-        battery, load = figure.subplots(2, 1, sharex=True)
-        figure.subplots_adjust(left=0.10, right=0.97, bottom=0.15, top=0.82, hspace=0.35)
-        figure.text(0.10, 0.95, "Батарея та навантаження", fontsize=20, weight="bold", color="#142b45")
+        axes = figure.subplots(4 if extended else 2, 1, sharex=True)
+        battery, load = axes[:2]
+        specs = [(battery, 1, "Заряд батареї, %", "#2563eb"),
+                 (load, 2, "Навантаження, Вт", "#cf7500")]
+        if extended:
+            specs.extend([(axes[2], 4, "Вхідна напруга, В", "#087f74"),
+                          (axes[3], 5, "Батарея, Вт   ·   + заряд   /   − розряд", "#7843b8")])
+        outages = []
+        for left, right in zip(rows, rows[1:]):
+            if not left[3] and right[0] - left[0] <= gap_seconds:
+                if outages and outages[-1][1] == left[0]:
+                    outages[-1][1] = right[0]
+                else:
+                    outages.append([left[0], right[0]])
+        figure.subplots_adjust(left=0.10, right=0.97, bottom=0.15, top=0.82, hspace=0.55)
+        figure.text(0.10, 0.95, "Енергомоніторинг", fontsize=20, weight="bold", color="#142b45")
         figure.text(
             0.10, 0.90,
             f"{PERIODS[period][1]}  ·  {start.astimezone(zone):%d.%m.%Y %H:%M} — "
             f"{end.astimezone(zone):%d.%m.%Y %H:%M}",
             fontsize=10, color="#52677c",
         )
-        for axis, column, title, color in (
-            (battery, 1, "Заряд батареї, %", "#2563eb"),
-            (load, 2, "Навантаження, Вт", "#cf7500"),
-        ):
+        for axis, column, title, color in specs:
+            for begin, finish in outages:
+                axis.axvspan(datetime.fromtimestamp(begin, timezone.utc),
+                             datetime.fromtimestamp(finish, timezone.utc), color="#ffe2df")
             axis.set_facecolor("white")
             axis.set_title(title, loc="left", fontsize=12, weight="bold", color="#142b45", pad=10)
             axis.grid(axis="both", color="#e3eaf2", linewidth=0.7)
@@ -72,7 +86,7 @@ def render_chart(
         figure.text(
             0.10, 0.035,
             f"Час: {zone}  ·  Прогалини на лініях — немає свіжих даних\n"
-            "Історія накопичується від моменту увімкнення цієї функції.",
+            "Рожеве тло позначає відсутність мережі за показниками інвертора.",
             fontsize=9, color="#52677c", linespacing=1.6,
         )
         image = BytesIO()
