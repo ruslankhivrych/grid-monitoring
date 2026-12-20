@@ -81,6 +81,9 @@ class Snapshot:
     load_energy_year: float | None = None    # eLoadYear, кВт·год
     load_energy_total: float | None = None   # eLoadTotal, кВт·год
 
+    grid_import_w: float | None = None
+    source: str = "cloud"
+
     @property
     def grid_known(self) -> bool:
         return grid_state(self.voltage, self.work_mode) in {GridState.PRESENT, GridState.ABSENT}
@@ -226,7 +229,9 @@ class FSolarClient:
         device_type: str = "OG",
         *,
         device_timezone: tzinfo = timezone.utc,
+        import_field: str = "",
     ):
+        self.import_field = import_field
         self.username = username
         self.password = password
         self.device_sn = device_sn
@@ -257,7 +262,12 @@ class FSolarClient:
             "dateStr": datetime.now(self.device_timezone).strftime("%Y-%m-%d %H:%M:%S"),
         }
         data = await self._post("/device/get_device_snapshot", body)
-        return parse_snapshot(data or {}, device_timezone=self.device_timezone)
+        snapshot = parse_snapshot(data or {}, device_timezone=self.device_timezone)
+        if self.import_field:
+            watts = _to_float((data or {}).get(self.import_field))
+            if watts is not None:
+                snapshot.grid_import_w = max(0, watts)
+        return snapshot
 
     async def get_alarms(self, days: int = 7) -> list[dict]:
         now_ms = int(time.time() * 1000)

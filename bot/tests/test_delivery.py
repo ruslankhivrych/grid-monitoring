@@ -330,7 +330,7 @@ def test_access_uses_all_configured_chat_ids(monkeypatch, chat_id, expected):
     assert bot_module._allowed(_update(chat_id)) is expected
 
 
-@pytest.mark.parametrize('handler', ['cmd_report', 'cmd_refresh', 'cmd_menu', 'cmd_status', 'cmd_battery', 'cmd_stats', 'cmd_history', 'cmd_outages', 'cmd_charts', 'on_text'])
+@pytest.mark.parametrize('handler', ['cmd_cost', 'cmd_report', 'cmd_refresh', 'cmd_menu', 'cmd_status', 'cmd_battery', 'cmd_stats', 'cmd_history', 'cmd_outages', 'cmd_charts', 'on_text'])
 @pytest.mark.parametrize('allowed_ids,chat_id,expected', [({123, 456}, 456, True), ({123, 456}, 789, False), (set(), 123, False)])
 def test_commands_and_menu_respect_allowlist(monkeypatch, handler, allowed_ids, chat_id, expected):
     monkeypatch.setattr(bot_module, 'cfg', replace(bot_module.cfg, allowed_chat_ids=frozenset(allowed_ids)))

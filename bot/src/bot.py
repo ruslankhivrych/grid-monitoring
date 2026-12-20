@@ -20,6 +20,7 @@ from telegram.ext import (
     filters,
 )
 
+from billing import costs
 from config import Config, load_config
 from charts import PERIODS, render_chart
 from detector import battery_direction
@@ -43,13 +44,18 @@ except Exception:  # noqa: BLE001 — невідома назва поясу →
     log.warning("Невідомий TIMEZONE=%s, використовую UTC", cfg.timezone)
     TZ = ZoneInfo("UTC")
 
-client = FSolarClient(
-    cfg.fsolar_username,
-    cfg.fsolar_password,
-    cfg.device_sn,
-    cfg.device_type,
-    device_timezone=TZ,
-)
+def make_source():
+    cloud = None
+    if cfg.source != "local":
+        cloud = FSolarClient(cfg.fsolar_username, cfg.fsolar_password, cfg.device_sn,
+                            cfg.device_type, device_timezone=TZ, import_field=cfg.import_field)
+    if cfg.source == "cloud":
+        return cloud
+    from local_source import LocalSource
+    return LocalSource(cfg, cloud)
+
+
+client = make_source()
 
 
 def _local_time(dt: datetime | None, fmt: str = "%H:%M:%S") -> str:
@@ -81,6 +87,7 @@ def _storage(context: ContextTypes.DEFAULT_TYPE):
 
 
 # Підписи кнопок постійної (reply) клавіатури — вони ж надходять як текст від користувача.
+BTN_COST = "💰 Витрати"
 BTN_REPORT = "📋 Звіти"
 BTN_REFRESH = "🔄 Оновити"
 BTN_STATUS = "🔌 Стан"
@@ -97,7 +104,7 @@ def _menu_kb(subscribed: bool) -> ReplyKeyboardMarkup:
     toggle = BTN_UNSUBSCRIBE if subscribed else BTN_SUBSCRIBE
     return ReplyKeyboardMarkup(
         [[BTN_STATUS, BTN_REFRESH], [BTN_BATTERY, BTN_STATS],
-         [BTN_CHARTS, BTN_REPORT], [BTN_OUTAGES, BTN_HISTORY], [toggle]],
+         [BTN_CHARTS, BTN_REPORT], [BTN_OUTAGES, BTN_HISTORY], [BTN_COST, toggle]],
         resize_keyboard=True,
         is_persistent=True,
     )
@@ -367,12 +374,12 @@ async def _send_snapshot(send, formatter, storage=None, force=False):
         log.warning("snapshot failed: %s", type(exc).__name__)
         snapshot = source.last
         if snapshot is None:
-            await send("⚠️ Не вдалося отримати дані FSolar.")
+            await send("⚠️ Не вдалося отримати дані інвертора.")
             return
         age = "невідомий"
         if snapshot.timestamp:
             age = format_duration((_utc_now() - snapshot.timestamp).total_seconds())
-        warning = f"⚠️ FSolar недоступний. Дані з кешу, вік показників: {age}.\n"
+        warning = f"⚠️ Джерело недоступне. Дані з кешу, вік показників: {age}.\n"
     text = formatter(snapshot)
     if storage and not warning:
         text += _projection(storage, snapshot)
@@ -447,6 +454,11 @@ def report_keyboard(db, chat):
     ])
 
 
+async def cmd_cost(update, context):
+    if _allowed(update):
+        await update.message.reply_text(costs(_storage(context), cfg, _utc_now().astimezone(TZ)))
+
+
 async def cmd_report(update, context):
     if not _allowed(update):
         return
@@ -516,7 +528,9 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     chat_id = update.effective_chat.id
     text = update.message.text
 
-    if text == BTN_REPORT:
+    if text == BTN_COST:
+        await cmd_cost(update, context)
+    elif text == BTN_REPORT:
         await cmd_report(update, context)
     elif text == BTN_REFRESH:
         await cmd_refresh(update, context)
@@ -543,7 +557,10 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 # --- фоновий поллер ---
 
 async def poll_job(context: ContextTypes.DEFAULT_TYPE) -> None:
-    storage = context.application.bot_data["storage"]
+    await collect(_storage(context))
+
+
+async def collect(storage):
     try:
         snapshot = await _cache().read(force=True)
     except Exception as exc:  # noqa: BLE001
@@ -603,13 +620,37 @@ async def delivery_job(context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def _on_shutdown(app: Application) -> None:
+    server = app.bot_data.get("dashboard")
+    if server:
+        await asyncio.to_thread(server.shutdown)
+        server.server_close()
     storage = app.bot_data.get("storage")
     if storage is not None:
         storage.close()
     await client.aclose()
 
 
+async def standalone():
+    from dashboard import start_dashboard
+    storage = Storage(cfg.db_path)
+    server = None
+    try:
+        server = start_dashboard(cfg, TZ)
+        while True:
+            await collect(storage)
+            await asyncio.sleep(cfg.poll_interval_minutes * 60)
+    finally:
+        if server:
+            await asyncio.to_thread(server.shutdown)
+            server.server_close()
+        storage.close()
+        await client.aclose()
+
+
 def main() -> None:
+    if cfg.standalone:
+        asyncio.run(standalone())
+        return
     # Python 3.12+/3.14: run_polling() викликає asyncio.get_event_loop(), який більше не
     # створює цикл автоматично і кидає RuntimeError — створюємо його явно.
     try:
@@ -619,6 +660,9 @@ def main() -> None:
 
     app = ApplicationBuilder().token(cfg.bot_token).post_shutdown(_on_shutdown).build()
     app.bot_data["storage"] = Storage(cfg.db_path)
+    if cfg.web_port:
+        from dashboard import start_dashboard
+        app.bot_data["dashboard"] = start_dashboard(cfg, TZ)
 
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("menu", cmd_menu))
@@ -628,6 +672,7 @@ def main() -> None:
     app.add_handler(CommandHandler("stats", cmd_stats))
     app.add_handler(CommandHandler("history", cmd_history))
     app.add_handler(CommandHandler("outages", cmd_outages))
+    app.add_handler(CommandHandler("cost", cmd_cost))
     app.add_handler(CommandHandler("report", cmd_report))
     app.add_handler(CallbackQueryHandler(on_report, pattern=r"^report:(day|week|month|on|off)$"))
     app.add_handler(CommandHandler("charts", cmd_charts))
@@ -639,7 +684,7 @@ def main() -> None:
         poll_job,
         interval=timedelta(minutes=cfg.poll_interval_minutes),
         first=timedelta(seconds=15),
-        name="fsolar-poll",
+        name="telemetry-poll",
     )
     app.job_queue.run_repeating(report_job, interval=60, first=20, name="reports")
     app.job_queue.run_repeating(

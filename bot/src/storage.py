@@ -20,6 +20,13 @@ class Outage:
 
 
 class Storage:
+    @classmethod
+    def reader(cls, path):
+        from pathlib import Path
+        db = cls.__new__(cls)
+        db._db = sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True)
+        return db
+
     def __init__(self, path: str):
         directory = os.path.dirname(path)
         if directory:
@@ -66,9 +73,9 @@ class Storage:
         with self._db:
             self._db.execute("BEGIN")
             for table, fields in {
-                "telemetry": dict.fromkeys(
-                    ("voltage", "frequency", "batt_power", "batt_voltage", "batt_current"), "REAL"
-                ),
+                "telemetry": {"source": "TEXT", **dict.fromkeys(
+                    ("voltage", "frequency", "batt_power", "batt_voltage", "batt_current", "grid_import_w"), "REAL"
+                )},
                 "pending_notifications": {
                     "next_retry_at": "INTEGER NOT NULL DEFAULT 0",
                     "last_error": "TEXT", "failed_at": "INTEGER",
@@ -121,10 +128,10 @@ class Storage:
             )
 
     def add_telemetry(self, ts, soc, load_power, present, snapshot=None) -> None:
-        extra = ("voltage", "frequency", "batt_power", "batt_voltage", "batt_current")
+        extra = ("voltage", "frequency", "batt_power", "batt_voltage", "batt_current", "grid_import_w", "source")
         self._db.execute(
             "INSERT OR IGNORE INTO telemetry(ts,soc,load_power,grid_present,"
-            "voltage,frequency,batt_power,batt_voltage,batt_current) VALUES(?,?,?,?,?,?,?,?,?)",
+            "voltage,frequency,batt_power,batt_voltage,batt_current,grid_import_w,source) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
             (ts, soc, load_power, int(present), *(getattr(snapshot, k, None) for k in extra)),
         )
         self._commit()
@@ -144,6 +151,18 @@ class Storage:
             "SELECT ts,soc,load_power,grid_present FROM telemetry "
             "WHERE ts >= ? AND ts <= ? ORDER BY ts", (start, end),
         ).fetchall()
+
+    def meter_rows(self, start, end):
+        return self._db.execute(
+            "SELECT ts,grid_import_w FROM telemetry WHERE ts BETWEEN ? AND ? ORDER BY ts",
+            (start, end),
+        ).fetchall()
+
+    def latest(self):
+        return self._db.execute(
+            "SELECT ts,grid_present,soc,load_power,voltage,batt_power,grid_import_w,source "
+            "FROM telemetry ORDER BY ts DESC LIMIT 1"
+        ).fetchone()
 
     def chart_rows(self, start, end):
         return self._db.execute(

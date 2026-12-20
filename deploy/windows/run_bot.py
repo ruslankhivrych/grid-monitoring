@@ -68,7 +68,7 @@ def main() -> int:
     try:
         from config import load_config
         cfg = load_config()
-        if not cfg.allowed_chat_ids:
+        if not cfg.allowed_chat_ids and not cfg.standalone:
             raise ValueError("Set ALLOWED_CHAT_ID before starting the Windows task")
         if args.check:
             log.info("Configuration validated for %s allowed chats", len(cfg.allowed_chat_ids))

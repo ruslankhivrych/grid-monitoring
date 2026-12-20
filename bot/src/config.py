@@ -1,5 +1,6 @@
 """Конфігурація бота зі змінних оточення (.env). Жодних секретів у коді."""
 import os
+import math
 import re
 from dataclasses import dataclass
 
@@ -31,6 +32,18 @@ class Config:
     stale_after_minutes: int = 15
     telemetry_retention_days: int = 90
     limits: Limits = Limits()
+    source: str = "cloud"
+    modbus_host: str = ""
+    modbus_port: int = 502
+    modbus_unit: int = 1
+    registers: dict | None = None
+    import_field: str = ""
+    day_rate: float | None = None
+    night_rate: float | None = None
+    night_start: int = 23
+    night_end: int = 7
+    web_port: int = 0
+    standalone: bool = False
 
 
 def _parse_allowed_chat_ids(raw: str) -> frozenset[int]:
@@ -102,12 +115,52 @@ def load_config() -> Config:
     if limits.max_v and limits.min_v >= limits.max_v:
         raise SystemExit("ALERT_MIN_V має бути менше ALERT_MAX_V")
 
+    source = os.getenv("GRID_SOURCE", "cloud").strip()
+    if source not in {"cloud", "local", "auto"}:
+        raise SystemExit("GRID_SOURCE: cloud, local, auto")
+    registers = host = None
+    if source != "cloud":
+        from local_source import parse_map
+        host = required("MODBUS_HOST")
+        registers = parse_map(required("MODBUS_MAP"))
+    port = positive_int("MODBUS_PORT", 502)
+    unit = positive_int("MODBUS_UNIT", 1)
+    if port > 65535 or unit > 247:
+        raise SystemExit("Перевірте MODBUS_PORT / MODBUS_UNIT")
+
+    def rate(key, default=None):
+        raw = os.getenv(key, "").strip()
+        if not raw:
+            return default
+        try:
+            value = float(raw.replace(",", "."))
+            if math.isfinite(value) and 0 <= value <= 100000:
+                return value
+        except ValueError:
+            pass
+        raise SystemExit(f"Перевірте {key}")
+
+    day = rate("DAY_RATE")
+    night = rate("NIGHT_RATE", day)
+    start = setting("NIGHT_START", 23, 23)
+    end = setting("NIGHT_END", 7, 23)
+    if start == end or (day is None and night is not None):
+        raise SystemExit("Перевірте DAY_RATE, NIGHT_START і NIGHT_END")
+    standalone = bool(setting("STANDALONE", 0, 1))
+    web_port = setting("WEB_PORT", 0, 65535)
+    if standalone and (source != "local" or not web_port):
+        raise SystemExit("STANDALONE=1 потребує GRID_SOURCE=local і WEB_PORT")
+    cloud = required if source != "local" else lambda key: ""
     return Config(
+        source=source, registers=registers, modbus_host=host or "",
+        modbus_port=port, modbus_unit=unit, web_port=web_port, standalone=standalone,
+        import_field=os.getenv("FSOLAR_IMPORT_W_FIELD", "").strip(),
+        day_rate=day, night_rate=night, night_start=start, night_end=end,
         limits=limits,
-        bot_token=required("TELEGRAM_BOT_TOKEN"),
-        fsolar_username=required("FSOLAR_USERNAME"),
-        fsolar_password=required("FSOLAR_PASSWORD"),
-        device_sn=required("FSOLAR_DEVICE_SN"),
+        bot_token="" if standalone else required("TELEGRAM_BOT_TOKEN"),
+        fsolar_username=cloud("FSOLAR_USERNAME"),
+        fsolar_password=cloud("FSOLAR_PASSWORD"),
+        device_sn=cloud("FSOLAR_DEVICE_SN"),
         device_type=os.environ.get("FSOLAR_DEVICE_TYPE", "OG").strip() or "OG",
         allowed_chat_ids=allowed_chat_ids,
         poll_interval_minutes=poll_interval_minutes,
