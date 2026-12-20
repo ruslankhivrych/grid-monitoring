@@ -9,6 +9,8 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
+from config import Limits
+from insights import forecast
 from fsolar import parse_snapshot
 from monitoring import is_fresh, process_observation
 from storage import Storage
@@ -255,3 +257,86 @@ def test_invalid_numeric_fields_are_not_stored_as_power(value):
     snapshot = parse_snapshot({'emsSoc': value, 'totalConsumPower': value})
     assert snapshot.soc is None
     assert snapshot.load_power is None
+
+
+@pytest.mark.parametrize("mode,voltage,expected", [
+    ("offline", None, None), ("unknown", None, None), ("Line Mode", 0, None),
+    ("Line Mode", None, True), ("Battery Mode", None, False), ("Battery Mode", 230, True),
+    ("", -1, None), ("Offline", 0, False),
+])
+def test_grid_states(mode, voltage, expected):
+    s = parse_snapshot({"workModeStr": mode, "acRInVolt": voltage})
+    assert (s.is_present if s.grid_known else None) is expected
+
+
+@pytest.mark.parametrize("present", [True, False])
+def test_transition_after_gap(storage, present):
+    observe(storage, sample(present=present))
+    observe(storage, sample(30, present=not present), 30)
+    message = storage.pending_notifications()[-1][2]
+    assert "12:00" in message and "12:30" in message and "невідомий" in message
+
+
+def test_old_schema_migrates_twice(tmp_path):
+    path = str(tmp_path / "old.db")
+    con = sqlite3.connect(path)
+    con.executescript("""
+        CREATE TABLE telemetry(ts INTEGER PRIMARY KEY,soc INTEGER,load_power REAL,grid_present INTEGER);
+        INSERT INTO telemetry VALUES(1,40,500,1);
+        CREATE TABLE pending_notifications(id INTEGER PRIMARY KEY,chat_id INTEGER,text TEXT,
+            attempts INTEGER DEFAULT 0,created_at TEXT DEFAULT CURRENT_TIMESTAMP);
+        INSERT INTO pending_notifications(id,chat_id,text) VALUES(1,123,'old');
+    """)
+    old = int(BASE.timestamp()) - 300
+    con.execute("UPDATE telemetry SET ts=?", (old,))
+    con.commit()
+    con.close()
+    for _ in range(2):
+        db = Storage(path)
+        assert db.ready_notifications(1) == [(1, 123, 'old', 0)]
+        assert db.recent_samples(old) == [(old, 40, None, 500, 1)]
+        observe(db, sample())
+        assert db._db.execute("SELECT voltage,batt_power FROM telemetry ORDER BY ts DESC LIMIT 1").fetchone() == (230,-500)
+        db.close()
+
+
+@pytest.mark.parametrize("watts,seconds", [(-500, 10800), (500, 18000)])
+def test_forecast(watts, seconds):
+    rows = [(t, 50, watts, 500, 1) for t in range(0, 901, 300)]
+    limits = Limits(capacity_wh=5000)
+    assert forecast(rows, limits, 900).seconds == seconds
+    assert forecast(rows[:-1], limits, 900) is None
+    assert forecast(rows, limits, 299) is None
+    assert forecast(rows, Limits(), 900) is None
+    for value in [0, None, -watts]:
+        assert forecast(rows + [(1000, 50, value, 500, 1)], limits, 900) is None
+
+
+def ingest(storage, snap, limits):
+    process_observation(storage, snap, snap.timestamp, stale_minutes=15, retention_days=90,
+                        limits=limits, zone=KYIV, transition_message=lambda *a: "grid",
+                        battery_message=lambda *a: "soc")
+
+
+def test_alerts_once_and_rearm(storage):
+    limits = Limits(load_w=450, max_v=225, no_charge_min=5, capacity_wh=1000)
+    for minute in range(0, 21, 5):
+        ingest(storage, sample(minute, soc=60 if minute == 0 else 40), limits)
+    messages = [r[2] for r in storage.pending_notifications()]
+    for term in ["навантаження", "Напруга", "заряджання", "резерву", "Швидкий"]:
+        assert sum(term in m for m in messages) == 1
+    normal = sample(21)
+    normal.voltage = 220
+    ingest(storage, normal, limits)
+    ingest(storage, sample(22), limits)
+    assert sum("Напруга" in row[2] for row in storage.pending_notifications()) == 2
+
+
+def test_grid_flapping_and_load_gap(storage):
+    limits = Limits(load_w=400)
+    for minute in [0, 25, 26, 27, 28, 29]:
+        ingest(storage, sample(minute, present=minute % 2 == 0), limits)
+    assert not any("навантаження" in r[2] for r in storage.pending_notifications())
+    ingest(storage, sample(30), limits)
+    ingest(storage, sample(31, present=False), limits)
+    assert sum("Нестабільна" in r[2] for r in storage.pending_notifications()) == 1

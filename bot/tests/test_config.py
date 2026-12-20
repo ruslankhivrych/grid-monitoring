@@ -53,3 +53,12 @@ def test_single_chat_and_one_minute_polling_remain_compatible(monkeypatch):
     config = load_config()
     assert config.allowed_chat_ids == frozenset({123})
     assert config.poll_interval_minutes == 1
+
+
+@pytest.mark.parametrize("key,value", [("BATTERY_RESERVE_PCT", "100"), ("ALERT_LOAD_W", "-1"),
+                                       ("BATTERY_CAPACITY_WH", "abc"), ("ALERT_MIN_V", "255")])
+def test_invalid_limits(monkeypatch, key, value):
+    monkeypatch.setenv("ALERT_MAX_V", "250")
+    monkeypatch.setenv(key, value)
+    with pytest.raises(SystemExit, match=key):
+        load_config()

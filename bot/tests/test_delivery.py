@@ -21,7 +21,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
 import bot as bot_module  # noqa: E402
 from fsolar import parse_snapshot  # noqa: E402
 from storage import Storage  # noqa: E402
-from telegram.error import Forbidden  # noqa: E402
+from telegram.error import Forbidden, RetryAfter  # noqa: E402
 
 
 @pytest.fixture(autouse=True)
@@ -84,16 +84,18 @@ def test_delivery_removes_sent_notification(tmp_path):
     storage.close()
 
 
-def test_failed_delivery_is_retried(tmp_path):
+def test_failed_delivery_is_retried(tmp_path, monkeypatch):
     storage = Storage(str(tmp_path / "bot.db"))
     _queue_notification(storage)
     telegram_bot = FakeTelegramBot(failures=1)
     context = _context(storage, telegram_bot)
 
+    monkeypatch.setattr(bot_module.time, "time", lambda: 1000)
     asyncio.run(bot_module.delivery_job(context))
     pending = storage.pending_notifications()
     assert pending[0][3] == 1
 
+    monkeypatch.setattr(bot_module.time, "time", lambda: 1030)
     asyncio.run(bot_module.delivery_job(context))
     assert telegram_bot.sent == [(123, "power lost")]
     assert storage.pending_notifications() == []
@@ -328,7 +330,7 @@ def test_access_uses_all_configured_chat_ids(monkeypatch, chat_id, expected):
     assert bot_module._allowed(_update(chat_id)) is expected
 
 
-@pytest.mark.parametrize('handler', ['cmd_menu', 'cmd_status', 'cmd_battery', 'cmd_stats', 'cmd_history', 'cmd_outages', 'cmd_charts', 'on_text'])
+@pytest.mark.parametrize('handler', ['cmd_refresh', 'cmd_menu', 'cmd_status', 'cmd_battery', 'cmd_stats', 'cmd_history', 'cmd_outages', 'cmd_charts', 'on_text'])
 @pytest.mark.parametrize('allowed_ids,chat_id,expected', [({123, 456}, 456, True), ({123, 456}, 789, False), (set(), 123, False)])
 def test_commands_and_menu_respect_allowlist(monkeypatch, handler, allowed_ids, chat_id, expected):
     monkeypatch.setattr(bot_module, 'cfg', replace(bot_module.cfg, allowed_chat_ids=frozenset(allowed_ids)))
@@ -418,10 +420,12 @@ def test_one_chat_failure_does_not_block_other_chats(monkeypatch):
     storage.queue_messages(['event'])
     telegram = FakeTelegramBot(failures=1)
     context = _context(storage, telegram)
+    monkeypatch.setattr(bot_module.time, "time", lambda: 1000)
     asyncio.run(bot_module.delivery_job(context))
     assert len(telegram.sent) == 1
     pending = storage.pending_notifications()
     assert len(pending) == 1 and pending[0][3] == 1
+    monkeypatch.setattr(bot_module.time, "time", lambda: 1030)
     asyncio.run(bot_module.delivery_job(context))
     assert sorted(telegram.sent) == [(123, 'event'), (456, 'event')]
     storage.close()
@@ -448,3 +452,95 @@ def test_blocked_chat_receives_no_more_attempts_from_cached_batch(monkeypatch):
 
 def teardown_module():
     asyncio.run(bot_module.client.aclose())
+
+
+def test_fifo_and_retry_after_survive_restart(tmp_path, monkeypatch):
+    path = str(tmp_path / "fifo.db")
+    db = Storage(path)
+    db.add_subscriber(123)
+    db.queue_messages(["lost", "restored"])
+    send = AsyncMock(side_effect=[RetryAfter(120), None, None])
+    telegram = SimpleNamespace(send_message=send)
+    monkeypatch.setattr(bot_module.time, "time", lambda: 1000)
+    asyncio.run(bot_module.delivery_job(_context(db, telegram)))
+    assert send.await_count == 1
+    db.close()
+    db = Storage(path)
+    assert db.ready_notifications(1119) == []
+    monkeypatch.setattr(bot_module.time, "time", lambda: 1120)
+    asyncio.run(bot_module.delivery_job(_context(db, telegram)))
+    assert [call.args[1] for call in send.await_args_list] == ["lost", "lost", "restored"]
+    db.close()
+
+
+def test_failed_archive_releases_next_message(monkeypatch):
+    db = Storage(":memory:")
+    db.add_subscriber(123)
+    db.queue_messages(["old", "new"])
+    telegram = FakeTelegramBot(12)
+    for attempt in range(12):
+        now = 10000 * (attempt + 1)
+        monkeypatch.setattr(bot_module.time, "time", lambda: now)
+        asyncio.run(bot_module.delivery_job(_context(db, telegram)))
+        assert not telegram.sent
+        if attempt < 11:
+            assert not db.ready_notifications(now + min(3600, 30 * 2**attempt) - 1)
+    assert db._db.execute("SELECT last_error FROM pending_notifications WHERE failed_at IS NOT NULL").fetchone() == ("RuntimeError",)
+    asyncio.run(bot_module.delivery_job(_context(db, telegram)))
+    assert telegram.sent == [(123, "new")]
+    db.close()
+
+
+def test_shared_snapshot_and_fallback(monkeypatch):
+    snapshot = parse_snapshot({"acRInVolt": 230, "dataTime": int(datetime.now().timestamp()*1000)})
+    api = AsyncMock(side_effect=[snapshot, RuntimeError("private")])
+    monkeypatch.setattr(bot_module, "client", SimpleNamespace(get_snapshot=api))
+    send = AsyncMock()
+
+    async def scenario():
+        cache = bot_module._cache()
+        assert await asyncio.gather(cache.read(), cache.read(True)) == [snapshot, snapshot]
+        assert await cache.read() is snapshot
+        assert api.await_count == 1
+        await bot_module._send_snapshot(send, bot_module._fmt_status, force=True)
+
+    asyncio.run(scenario())
+    text = send.await_args.args[0]
+    assert "кешу" in text and "230" in text and "private" not in text
+    assert api.await_count == 2
+
+
+def test_battery_command_uses_persisted_samples(tmp_path, monkeypatch):
+    from config import Limits
+
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    monkeypatch.setattr(bot_module, "_utc_now", lambda: now)
+    ts = int(now.timestamp())
+    monkeypatch.setattr(bot_module, "cfg", replace(bot_module.cfg, limits=Limits(capacity_wh=5000)))
+    db = Storage(str(tmp_path / "history.db"))
+    for offset in [900, 600, 300, 0]:
+        snap = parse_snapshot({"dataTime": (ts - offset) * 1000, "acRInVolt": 0,
+                               "emsSoc": 50, "emsPowerTotal": -500})
+        bot_module._process_observation(db, snap)
+    monkeypatch.setattr(bot_module, "client", FakeFSolarClient(snap))
+    update = _update(123)
+    asyncio.run(bot_module.cmd_battery(update, _context(db, FakeTelegramBot())))
+    text = update.message.reply_text.await_args.args[0]
+    assert "резерву 20% ≈ 3 год" in text and "1500 Вт·год" in text
+    db.close()
+
+
+def test_cache_ttl(monkeypatch):
+    clock = SimpleNamespace(monotonic=lambda: 100)
+    monkeypatch.setattr(bot_module, "time", clock)
+    api = AsyncMock(side_effect=["a", "b"])
+    cache = bot_module.SnapshotCache(SimpleNamespace(get_snapshot=api))
+
+    async def scenario():
+        assert await cache.read() == "a"
+        clock.monotonic = lambda: 119
+        assert await cache.read() == "a"
+        clock.monotonic = lambda: 120
+        assert await cache.read() == "b"
+
+    asyncio.run(scenario())

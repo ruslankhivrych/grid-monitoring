@@ -4,6 +4,7 @@ from __future__ import annotations
 from datetime import datetime, timezone, tzinfo
 from typing import Callable
 
+from insights import check_alerts
 from detector import battery_direction, detect_battery_thresholds, detect_transition
 from fsolar import Snapshot
 from storage import Outage, Storage
@@ -34,6 +35,7 @@ def process_observation(
     snapshot: Snapshot | None,
     now: datetime,
     *,
+    limits=None,
     stale_minutes: int,
     retention_days: int,
     zone: tzinfo,
@@ -113,10 +115,20 @@ def process_observation(
         if transition is None:
             storage.set_last_present(snapshot.is_present)
         else:
+            message = transition_message(transition, snapshot, outage)
+            if previous_ts is not None and (gap or was_offline):
+                before = datetime.fromtimestamp(previous_ts, zone)
+                state = "є" if snapshot.is_present else "відсутня"
+                _, newline, detail = message.partition("\n")
+                message = (
+                    f"⚡ Мережа {state} станом на {timestamp.astimezone(zone):%d.%m %H:%M}."
+                    f" Попередній стан зафіксовано {before:%d.%m %H:%M}."
+                    " Точний час зміни невідомий." + newline + detail
+                )
             storage.record_transition(
                 snapshot.is_present, transition, snapshot.soc,
                 timestamp.astimezone(timezone.utc),
-                transition_message(transition, snapshot, outage),
+                message,
             )
 
         if snapshot.soc is not None:
@@ -129,6 +141,8 @@ def process_observation(
                     [battery_message(flow, threshold, snapshot) for flow, threshold in alerts],
                 )
 
-        storage.add_telemetry(sample_ts, snapshot.soc, snapshot.load_power, snapshot.is_present)
+        storage.add_telemetry(sample_ts, snapshot.soc, snapshot.load_power, snapshot.is_present, snapshot)
+        if limits:
+            check_alerts(storage, snapshot, sample_ts, limits, stale_minutes * 60, gap or was_offline)
         storage.set_value("last_processed_at", sample_ts)
         storage.prune_telemetry(now_ts - retention_days * 86400)

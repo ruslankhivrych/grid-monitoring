@@ -3,11 +3,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
+import math
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup, Update
-from telegram.error import Forbidden
+from telegram.error import Forbidden, RetryAfter
 from telegram.ext import (
     Application,
     ApplicationBuilder,
@@ -22,6 +24,7 @@ from config import Config, load_config
 from charts import PERIODS, render_chart
 from detector import battery_direction
 from fsolar import FSolarClient, Snapshot
+from insights import forecast
 from monitoring import format_duration, is_fresh, process_observation
 from storage import Outage, Storage
 
@@ -77,6 +80,7 @@ def _storage(context: ContextTypes.DEFAULT_TYPE):
 
 
 # Підписи кнопок постійної (reply) клавіатури — вони ж надходять як текст від користувача.
+BTN_REFRESH = "🔄 Оновити"
 BTN_STATUS = "🔌 Стан"
 BTN_BATTERY = "🔋 Батарея"
 BTN_STATS = "📊 Споживання"
@@ -90,7 +94,7 @@ BTN_UNSUBSCRIBE = "🔕 Відписатись"
 def _menu_kb(subscribed: bool) -> ReplyKeyboardMarkup:
     toggle = BTN_UNSUBSCRIBE if subscribed else BTN_SUBSCRIBE
     return ReplyKeyboardMarkup(
-        [[BTN_STATUS, BTN_BATTERY], [BTN_STATS, BTN_HISTORY], [BTN_OUTAGES, BTN_CHARTS], [toggle]],
+        [[BTN_STATUS, BTN_BATTERY], [BTN_STATS, BTN_HISTORY], [BTN_OUTAGES, BTN_CHARTS], [BTN_REFRESH, toggle]],
         resize_keyboard=True,
         is_persistent=True,
     )
@@ -287,7 +291,7 @@ def _fmt_history(events) -> str:
         soc_str = f" ({soc}%)" if soc is not None else ""
         when = _local_datetime(ts)
         lines.append(f"{icon} {when} — мережа {label}{soc_str}")
-    return "Останні події:\n" + "\n".join(lines)
+    return "Останні події (час виявлення):\n" + "\n".join(lines)
 
 
 def _local_datetime(iso_ts: str) -> str:
@@ -303,34 +307,78 @@ def _local_datetime(iso_ts: str) -> str:
 
 # --- спільні дії (команда + кнопка) ---
 
-async def _send_status(send) -> None:
+class SnapshotCache:
+    def __init__(self, source):
+        self.source = source
+        self.last = None
+        self.expires = 0
+        self.task = None
+
+    async def _fetch(self):
+        snapshot = await self.source.get_snapshot()
+        self.last = snapshot
+        self.expires = time.monotonic() + 20
+        return snapshot
+
+    async def read(self, force=False):
+        if self.task is None or self.task.done():
+            if not force and self.last is not None and time.monotonic() < self.expires:
+                return self.last
+            self.task = asyncio.create_task(self._fetch())
+        return await asyncio.shield(self.task)
+
+
+cache = SnapshotCache(client)
+
+
+def _cache():
+    global cache
+    if cache.source is not client:
+        cache = SnapshotCache(client)
+    return cache
+
+
+def _projection(storage, s):
+    if not cfg.limits.capacity_wh or not is_fresh(s.timestamp, _utc_now(), cfg.stale_after_minutes):
+        return ""
+    ts = int(s.timestamp.timestamp())
+    rows = storage.recent_samples(ts)
+    if not rows or rows[-1][0] != ts:
+        rows.append((ts, s.soc, s.batt_power, s.load_power, s.is_present))
+    estimate = forecast(rows, cfg.limits, cfg.stale_after_minutes * 60)
+    if not estimate:
+        return ""
+    target = "100%" if estimate.charging else f"резерву {cfg.limits.reserve}%"
+    return (
+        f"\n⏳ До {target} ≈ {format_duration(estimate.seconds)}"
+        f" від часу виміру\n{estimate.wh:.0f} Вт·год · у середньому {estimate.watts:.0f} Вт"
+    )
+
+
+async def _send_snapshot(send, formatter, storage=None, force=False):
+    source = _cache()
+    warning = ""
     try:
-        snapshot = await client.get_snapshot()
-    except Exception as exc:  # noqa: BLE001
-        log.warning("status failed: %s", exc)
-        await send(f"⚠️ Не вдалося отримати дані: {exc}")
-        return
-    await send(_fmt_status(snapshot))
+        snapshot = await source.read(force)
+    except Exception as exc:
+        log.warning("snapshot failed: %s", type(exc).__name__)
+        snapshot = source.last
+        if snapshot is None:
+            await send("⚠️ Не вдалося отримати дані FSolar.")
+            return
+        age = "невідомий"
+        if snapshot.timestamp:
+            age = format_duration((_utc_now() - snapshot.timestamp).total_seconds())
+        warning = f"⚠️ FSolar недоступний. Дані з кешу, вік показників: {age}.\n"
+    text = formatter(snapshot)
+    if storage and not warning:
+        text += _projection(storage, snapshot)
+    await send(warning + text)
 
 
-async def _send_battery(send) -> None:
-    try:
-        snapshot = await client.get_snapshot()
-    except Exception as exc:  # noqa: BLE001
-        log.warning("battery failed: %s", exc)
-        await send(f"⚠️ Не вдалося отримати дані: {exc}")
-        return
-    await send(_fmt_battery(snapshot))
-
-
-async def _send_stats(send) -> None:
-    try:
-        snapshot = await client.get_snapshot()
-    except Exception as exc:  # noqa: BLE001
-        log.warning("stats failed: %s", exc)
-        await send(f"⚠️ Не вдалося отримати статистику: {exc}")
-        return
-    await send(_fmt_stats(snapshot))
+async def cmd_refresh(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if _allowed(update):
+        await _send_snapshot(update.message.reply_text, _fmt_status, force=True)
 
 
 # --- команди ---
@@ -363,17 +411,17 @@ async def cmd_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if _allowed(update):
-        await _send_status(update.message.reply_text)
+        await _send_snapshot(update.message.reply_text, _fmt_status)
 
 
 async def cmd_battery(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if _allowed(update):
-        await _send_battery(update.message.reply_text)
+        await _send_snapshot(update.message.reply_text, _fmt_battery, _storage(context))
 
 
 async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if _allowed(update):
-        await _send_stats(update.message.reply_text)
+        await _send_snapshot(update.message.reply_text, _fmt_stats)
 
 
 async def cmd_history(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -418,12 +466,14 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     chat_id = update.effective_chat.id
     text = update.message.text
 
-    if text == BTN_STATUS:
-        await _send_status(update.message.reply_text)
+    if text == BTN_REFRESH:
+        await cmd_refresh(update, context)
+    elif text == BTN_STATUS:
+        await _send_snapshot(update.message.reply_text, _fmt_status)
     elif text == BTN_BATTERY:
-        await _send_battery(update.message.reply_text)
+        await _send_snapshot(update.message.reply_text, _fmt_battery, _storage(context))
     elif text == BTN_STATS:
-        await _send_stats(update.message.reply_text)
+        await _send_snapshot(update.message.reply_text, _fmt_stats)
     elif text == BTN_HISTORY:
         await update.message.reply_text(_fmt_history(storage.recent_events()))
     elif text == BTN_OUTAGES:
@@ -443,7 +493,7 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 async def poll_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     storage = context.application.bot_data["storage"]
     try:
-        snapshot = await client.get_snapshot()
+        snapshot = await _cache().read(force=True)
     except Exception as exc:  # noqa: BLE001
         log.warning("poll failed: %s", type(exc).__name__)
         snapshot = None
@@ -453,7 +503,7 @@ async def poll_job(context: ContextTypes.DEFAULT_TYPE) -> None:
 def _process_observation(storage: Storage, snapshot: Snapshot | None) -> None:
     process_observation(
         storage, snapshot, _utc_now(), stale_minutes=cfg.stale_after_minutes,
-        retention_days=cfg.telemetry_retention_days, zone=TZ,
+        retention_days=cfg.telemetry_retention_days, zone=TZ, limits=cfg.limits,
         transition_message=_fmt_transition, battery_message=_fmt_battery_threshold,
     )
 
@@ -469,7 +519,10 @@ async def delivery_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     for chat_id in storage.subscribers():
         if chat_id not in cfg.allowed_chat_ids:
             storage.remove_subscriber(chat_id)
-    for notification_id, chat_id, message, attempts in storage.pending_notifications():
+    blocked = set()
+    for notification_id, chat_id, message, attempts in storage.ready_notifications(int(time.time())):
+        if chat_id in blocked:
+            continue
         # Recheck each send: /stop or Forbidden may have removed the subscription
         # while a previous message in this batch was being sent.
         if chat_id not in cfg.allowed_chat_ids or chat_id not in storage.subscribers():
@@ -481,8 +534,18 @@ async def delivery_job(context: ContextTypes.DEFAULT_TYPE) -> None:
             storage.remove_subscriber(chat_id)
             log.warning("chat %s rejected the bot; subscription removed: %s", chat_id, exc)
         except Exception as exc:  # noqa: BLE001
-            storage.mark_notification_failed(notification_id)
-            log.warning("send to %s failed (attempt %s): %s", chat_id, attempts + 1, exc)
+            blocked.add(chat_id)
+            now = math.ceil(time.time())
+            delay = min(3600, 30 * 2 ** min(7, attempts))
+            if isinstance(exc, RetryAfter):
+                retry = exc.retry_after
+                if isinstance(retry, timedelta):
+                    retry = retry.total_seconds()
+                delay = max(delay, math.ceil(retry))
+            archived = now if attempts >= 11 else None
+            storage.mark_notification_failed(notification_id, now + delay, type(exc).__name__, archived)
+            log.warning("delivery %s attempt %s: %s archived=%s",
+                        notification_id, attempts + 1, type(exc).__name__, bool(archived))
         else:
             storage.mark_notification_sent(notification_id)
 
@@ -507,6 +570,7 @@ def main() -> None:
 
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("menu", cmd_menu))
+    app.add_handler(CommandHandler("refresh", cmd_refresh))
     app.add_handler(CommandHandler("status", cmd_status))
     app.add_handler(CommandHandler("battery", cmd_battery))
     app.add_handler(CommandHandler("stats", cmd_stats))

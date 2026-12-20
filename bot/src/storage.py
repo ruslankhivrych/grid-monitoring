@@ -63,7 +63,24 @@ class Storage:
             CREATE INDEX IF NOT EXISTS idx_outages_started ON outages(started_at);
             """
         )
-        self._db.commit()
+        with self._db:
+            self._db.execute("BEGIN")
+            for table, fields in {
+                "telemetry": dict.fromkeys(
+                    ("voltage", "frequency", "batt_power", "batt_voltage", "batt_current"), "REAL"
+                ),
+                "pending_notifications": {
+                    "next_retry_at": "INTEGER NOT NULL DEFAULT 0",
+                    "last_error": "TEXT", "failed_at": "INTEGER",
+                },
+            }.items():
+                existing = {row[1] for row in self._db.execute(f"PRAGMA table_info({table})")}
+                for name, kind in fields.items():
+                    if name not in existing:
+                        self._db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {kind}")
+            self._db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_queue_chat ON pending_notifications(chat_id,id)"
+            )
 
     def close(self) -> None:
         self._db.close()
@@ -103,12 +120,20 @@ class Storage:
                 ((chat_id, message) for message in messages for chat_id in self.subscribers()),
             )
 
-    def add_telemetry(self, ts: int, soc: int | None, load_power: float | None, present: bool) -> None:
+    def add_telemetry(self, ts, soc, load_power, present, snapshot=None) -> None:
+        extra = ("voltage", "frequency", "batt_power", "batt_voltage", "batt_current")
         self._db.execute(
-            "INSERT OR IGNORE INTO telemetry(ts,soc,load_power,grid_present) VALUES(?,?,?,?)",
-            (ts, soc, load_power, int(present)),
+            "INSERT OR IGNORE INTO telemetry(ts,soc,load_power,grid_present,"
+            "voltage,frequency,batt_power,batt_voltage,batt_current) VALUES(?,?,?,?,?,?,?,?,?)",
+            (ts, soc, load_power, int(present), *(getattr(snapshot, k, None) for k in extra)),
         )
         self._commit()
+
+    def recent_samples(self, ts: int) -> list[tuple]:
+        return self._db.execute(
+            "SELECT ts,soc,batt_power,load_power,grid_present FROM telemetry "
+            "WHERE ts BETWEEN ? AND ? ORDER BY ts", (ts - 1800, ts)
+        ).fetchall()
 
     def prune_telemetry(self, before: int) -> None:
         self._db.execute("DELETE FROM telemetry WHERE ts < ?", (before,))
@@ -266,7 +291,7 @@ class Storage:
     def pending_notifications(self, limit: int = 100) -> list[tuple[int, int, str, int]]:
         return self._db.execute(
             "SELECT id, chat_id, text, attempts FROM pending_notifications "
-            "ORDER BY id LIMIT ?",
+            "WHERE failed_at IS NULL ORDER BY id LIMIT ?",
             (limit,),
         ).fetchall()
 
@@ -274,9 +299,20 @@ class Storage:
         self._db.execute("DELETE FROM pending_notifications WHERE id=?", (notification_id,))
         self._commit()
 
-    def mark_notification_failed(self, notification_id: int) -> None:
+    def ready_notifications(self, now: int) -> list[tuple]:
+        return self._db.execute(
+            """SELECT id, chat_id, text, attempts FROM pending_notifications AS n
+               WHERE failed_at IS NULL AND NOT EXISTS (
+                 SELECT 1 FROM pending_notifications AS earlier
+                 WHERE earlier.chat_id=n.chat_id AND earlier.id<=n.id
+                   AND earlier.failed_at IS NULL AND earlier.next_retry_at>?
+               ) ORDER BY id LIMIT 100""", (now,)
+        ).fetchall()
+
+    def mark_notification_failed(self, notification_id: int, retry_at=0, error=None, failed_at=None):
         self._db.execute(
-            "UPDATE pending_notifications SET attempts=attempts+1 WHERE id=?",
-            (notification_id,),
+            "UPDATE pending_notifications SET attempts=attempts+1, next_retry_at=?, "
+            "last_error=?, failed_at=? WHERE id=?",
+            (retry_at, error, failed_at, notification_id),
         )
         self._commit()

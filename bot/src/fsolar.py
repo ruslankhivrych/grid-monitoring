@@ -10,6 +10,7 @@ import base64
 import math
 import re
 import time
+from enum import Enum
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone, tzinfo
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -40,6 +41,27 @@ class _TokenExpired(Exception):
     """Внутрішня: code == 998."""
 
 
+class GridState(Enum):
+    PRESENT = "present"
+    ABSENT = "absent"
+    UNKNOWN = "unknown"
+    UNSTABLE = "unstable"
+
+
+def grid_state(voltage, mode):
+    line = mode.casefold() in {"line", "line mode"}
+    if voltage is None or voltage < 0:
+        if line:
+            return GridState.PRESENT
+        if mode.casefold() in {"battery", "battery mode", "off-grid mode"}:
+            return GridState.ABSENT
+        return GridState.UNKNOWN
+    # Battery operation can coexist with a live AC input.
+    if voltage > MAINS_VOLTAGE_THRESHOLD:
+        return GridState.PRESENT
+    return GridState.UNSTABLE if line else GridState.ABSENT
+
+
 @dataclass
 class Snapshot:
     is_present: bool
@@ -61,7 +83,7 @@ class Snapshot:
 
     @property
     def grid_known(self) -> bool:
-        return self.voltage is not None or bool(self.work_mode)
+        return grid_state(self.voltage, self.work_mode) in {GridState.PRESENT, GridState.ABSENT}
 
 
 def _to_float(value) -> float | None:
@@ -138,12 +160,11 @@ def parse_snapshot(data: dict, *, device_timezone: tzinfo = timezone.utc) -> Sna
     frequency = _to_float(data.get("acRInFreq"))
     work_mode = (data.get("workModeStr") or "").strip()
 
-    # Стан мережі: напруга на вході > порога АБО режим "Line".
-    is_present = (voltage or 0) > MAINS_VOLTAGE_THRESHOLD or "line" in work_mode.lower()
+    is_present = grid_state(voltage, work_mode) is GridState.PRESENT
 
     soc_raw = _first_present(data.get("emsSoc"), data.get("emsSocAvg"), data.get("battSoc"))
     soc_f = _to_float(soc_raw)
-    soc = int(soc_f) if soc_f is not None else None
+    soc = int(soc_f) if soc_f is not None and 0 <= soc_f <= 100 else None
 
     timestamp = _snapshot_timestamp(data, device_timezone)
 
