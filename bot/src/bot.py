@@ -20,6 +20,8 @@ from telegram.ext import (
     filters,
 )
 
+import charge
+import dtek
 import panel
 from billing import costs, integrate
 from config import Config, load_config
@@ -514,6 +516,8 @@ def _panel_content(db, chat):
             f"{_panel_energy(db, s, now)}\n"
             f"Імпорт · {_fmt_power(s.grid_import_w)}\n\n💰 {bill}"
         )
+    if not panel.active(db, chat, "settings") and dtek.cached(db, _utc_now()):
+        text += "\n\n" + dtek.describe(db, cfg, chat, _utc_now(), True)
     return dict(text=text, reply_markup=panel.keyboard(db, chat))
 
 
@@ -582,6 +586,8 @@ async def on_panel(update, context):
         return
     await query.answer()
     send = query.message.reply_text
+    if action == "dtekview":
+        return await send_dtek(send, db, chat)
     if action == "charts":
         return await _send_charts(query.message, db)
     if action == "battery":
@@ -593,6 +599,8 @@ async def on_panel(update, context):
                           reply_markup=report_keyboard(db, chat))
     if action in panel.CATEGORIES or action == "auto":
         panel.toggle(db, chat, action)
+        if action == "dtek":
+            dtek.reminders(db, cfg, _utc_now())
     elif action in ("settings", "back"):
         db.set_value(f"settings_{chat}", int(action == "settings"))
     if action in ("refresh", "back"):
@@ -617,6 +625,45 @@ async def panel_job(context):
             db.remove_subscriber(chat)
         except TelegramError as exc:
             log.warning("panel edit failed: %s", type(exc).__name__)
+
+
+async def send_dtek(send, db, chat):
+    await dtek.refresh(db, _utc_now())
+    now = _utc_now()
+    dtek.reminders(db, cfg, now)
+    await send(dtek.describe(db, cfg, chat, now) +
+               "\nЗмінити чергу: /dtek 4.2\n" + dtek.URL, disable_web_page_preview=True)
+
+
+async def cmd_charge(update, context):
+    if _allowed(update):
+        await charge.show(update, context, cfg)
+
+
+async def on_charge(update, context):
+    await charge.callback(update, context, cfg)
+
+
+async def cmd_dtek(update, context):
+    if not _allowed(update):
+        return
+    db = _storage(context)
+    chat = update.effective_chat.id
+    args = getattr(context, "args", None)
+    if args:
+        group = args[0].replace(",", ".")
+        if group not in dtek.GROUPS or len(args) != 1:
+            await update.message.reply_text("Вкажіть чергу від 1.1 до 6.2, наприклад /dtek 4.2")
+            return
+        db.set_value(f"dtek_group_{chat}", group)
+    await send_dtek(update.message.reply_text, db, chat)
+
+
+async def dtek_job(context):
+    db = _storage(context)
+    if cfg.allowed_chat_ids:
+        await dtek.refresh(db, _utc_now())
+        dtek.reminders(db, cfg, _utc_now())
 
 
 async def cmd_cost(update, context):
@@ -755,9 +802,10 @@ async def delivery_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     for chat_id in storage.subscribers():
         if chat_id not in cfg.allowed_chat_ids:
             storage.remove_subscriber(chat_id)
+    dtek.reminders(storage, cfg, _utc_now())
     blocked = set()
     for notification_id, chat_id, message, attempts in storage.ready_notifications(int(time.time())):
-        if chat_id in blocked:
+        if chat_id in blocked or not storage.still_pending(notification_id, int(time.time())):
             continue
         # Recheck each send: /stop or Forbidden may have removed the subscription
         # while a previous message in this batch was being sent.
@@ -832,10 +880,13 @@ def main() -> None:
         app.bot_data["dashboard"] = start_dashboard(cfg, TZ)
 
     app.add_handler(CommandHandler("start", cmd_start))
+    app.add_handler(CommandHandler("charge", cmd_charge))
+    app.add_handler(CallbackQueryHandler(on_charge, pattern=r"^charge:(?:[0-9]+:[0-9]+|(?:yes|no):[a-f0-9]{16})$"))
+    app.add_handler(CommandHandler("dtek", cmd_dtek))
     app.add_handler(CommandHandler("dashboard", cmd_dashboard))
     app.add_handler(CommandHandler("settings", cmd_settings))
     app.add_handler(CallbackQueryHandler(
-        on_panel, pattern=r"^panel:(refresh|auto|settings|back|charts|battery|cost|report|grid|connection|alerts|reports|soc)$"
+        on_panel, pattern=r"^panel:(dtek|dtekview|refresh|auto|settings|back|charts|battery|cost|report|grid|connection|alerts|reports|soc)$"
     ))
     app.add_handler(CommandHandler("menu", cmd_menu))
     app.add_handler(CommandHandler("refresh", cmd_refresh))
@@ -858,6 +909,7 @@ def main() -> None:
         first=timedelta(seconds=15),
         name="telemetry-poll",
     )
+    app.job_queue.run_repeating(dtek_job, interval=60, first=23, name="dtek")
     app.job_queue.run_repeating(panel_job, interval=60, first=30, name="telegram-panels")
     app.job_queue.run_repeating(report_job, interval=60, first=20, name="reports")
     app.job_queue.run_repeating(

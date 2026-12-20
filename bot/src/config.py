@@ -1,5 +1,6 @@
 """Конфігурація бота зі змінних оточення (.env). Жодних секретів у коді."""
 import os
+import charge
 import math
 import re
 from dataclasses import dataclass
@@ -44,6 +45,9 @@ class Config:
     night_end: int = 7
     web_port: int = 0
     standalone: bool = False
+    dtek_group: str = "4.2"
+    dtek_efficiency: int = 90
+    control: charge.Control | None = None
 
 
 def _parse_allowed_chat_ids(raw: str) -> frozenset[int]:
@@ -151,7 +155,13 @@ def load_config() -> Config:
     if standalone and (source != "local" or not web_port):
         raise SystemExit("STANDALONE=1 потребує GRID_SOURCE=local і WEB_PORT")
     cloud = required if source != "local" else lambda key: ""
+    group = os.getenv("DTEK_GROUP", "4.2").strip().replace(",", ".")
+    efficiency = positive_int("DTEK_EFFICIENCY_PCT", 90)
+    if not re.fullmatch(r"[1-6]\.[12]", group) or efficiency > 100:
+        raise SystemExit("Перевірте DTEK_GROUP та DTEK_EFFICIENCY_PCT")
     return Config(
+        control=charge.settings(allowed_chat_ids, source, registers),
+        dtek_group=group, dtek_efficiency=efficiency,
         source=source, registers=registers, modbus_host=host or "",
         modbus_port=port, modbus_unit=unit, web_port=web_port, standalone=standalone,
         import_field=os.getenv("FSOLAR_IMPORT_W_FIELD", "").strip(),

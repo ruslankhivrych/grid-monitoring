@@ -2,6 +2,7 @@
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
 CATEGORIES = {
+    "dtek": "ДТЕК за 30 хв",
     "grid": "Мережа",
     "soc": "Пороги заряду",
     "connection": "Зв’язок",
@@ -40,6 +41,7 @@ def keyboard(db, chat):
             [button("🔄 Оновити", "refresh"), button("📈 Графіки", "charts")],
             [button("🔋 Батарея", "battery"), button("💰 Витрати", "cost")],
             [button("📋 Звіти", "report"), button("⚙️ Сповіщення", "settings")],
+            [button("🗓 Графік ДТЕК", "dtekview")],
             [button(auto, "auto")],
         ]
     return InlineKeyboardMarkup(rows)

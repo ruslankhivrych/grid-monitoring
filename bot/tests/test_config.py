@@ -62,3 +62,11 @@ def test_invalid_limits(monkeypatch, key, value):
     monkeypatch.setenv(key, value)
     with pytest.raises(SystemExit, match=key):
         load_config()
+
+
+@pytest.mark.parametrize("name,value", [("DTEK_GROUP","6.3"), ("DTEK_GROUP","4x2"),
+                                         ("DTEK_EFFICIENCY_PCT","101"), ("DTEK_EFFICIENCY_PCT","0")])
+def test_bad_dtek_settings(monkeypatch, name, value):
+    monkeypatch.setenv(name,value)
+    with pytest.raises(SystemExit, match="DTEK"):
+        load_config()

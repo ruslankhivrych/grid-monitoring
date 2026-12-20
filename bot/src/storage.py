@@ -78,7 +78,7 @@ class Storage:
                 )},
                 "pending_notifications": {
                     "next_retry_at": "INTEGER NOT NULL DEFAULT 0",
-                    "last_error": "TEXT", "failed_at": "INTEGER",
+                    "last_error": "TEXT", "failed_at": "INTEGER", "dtek_expires": "INTEGER",
                 },
             }.items():
                 existing = {row[1] for row in self._db.execute(f"PRAGMA table_info({table})")}
@@ -174,10 +174,21 @@ class Storage:
             "WHERE ts BETWEEN ? AND ? ORDER BY ts", (start, end),
         ).fetchall()
 
-    def queue_for_chat(self, chat, message):
-        self._db.execute("INSERT INTO pending_notifications(chat_id,text) VALUES(?,?)",
-                         (chat, message))
+    def cancel_dtek(self, chat):
+        cursor = self._db.execute(
+            "DELETE FROM pending_notifications WHERE chat_id=? AND dtek_expires IS NOT NULL", (chat,))
         self._commit()
+        return cursor.rowcount
+
+    def queue_for_chat(self, chat, message, expires=None):
+        self._db.execute("INSERT INTO pending_notifications(chat_id,text,dtek_expires) VALUES(?,?,?)",
+                         (chat, message, expires))
+        self._commit()
+
+    def still_pending(self, notification_id, now):
+        return self._db.execute(
+            "SELECT 1 FROM pending_notifications WHERE id=? AND (dtek_expires IS NULL OR dtek_expires>?)",
+            (notification_id, now)).fetchone() is not None
 
     def open_outage(self) -> Outage | None:
         row = self._db.execute(
@@ -325,6 +336,8 @@ class Storage:
         self._commit()
 
     def ready_notifications(self, now: int) -> list[tuple]:
+        self._db.execute("DELETE FROM pending_notifications WHERE dtek_expires<=?", (now,))
+        self._commit()
         return self._db.execute(
             """SELECT id, chat_id, text, attempts FROM pending_notifications AS n
                WHERE failed_at IS NULL AND NOT EXISTS (

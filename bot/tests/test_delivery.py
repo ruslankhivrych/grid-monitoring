@@ -330,7 +330,7 @@ def test_access_uses_all_configured_chat_ids(monkeypatch, chat_id, expected):
     assert bot_module._allowed(_update(chat_id)) is expected
 
 
-@pytest.mark.parametrize('handler', ['cmd_dashboard', 'cmd_settings', 'cmd_cost', 'cmd_report', 'cmd_refresh', 'cmd_menu', 'cmd_status', 'cmd_battery', 'cmd_stats', 'cmd_history', 'cmd_outages', 'cmd_charts', 'on_text'])
+@pytest.mark.parametrize('handler', ['cmd_charge', 'cmd_dashboard', 'cmd_settings', 'cmd_cost', 'cmd_report', 'cmd_refresh', 'cmd_menu', 'cmd_status', 'cmd_battery', 'cmd_stats', 'cmd_history', 'cmd_outages', 'cmd_charts', 'on_text'])
 @pytest.mark.parametrize('allowed_ids,chat_id,expected', [({123, 456}, 456, True), ({123, 456}, 789, False), (set(), 123, False)])
 def test_commands_and_menu_respect_allowlist(monkeypatch, handler, allowed_ids, chat_id, expected):
     monkeypatch.setattr(bot_module, 'cfg', replace(bot_module.cfg, allowed_chat_ids=frozenset(allowed_ids)))
@@ -701,4 +701,22 @@ def test_panel_failure_and_unsubscribe(monkeypatch):
     asyncio.run(bot_module.on_panel(panel_update(action="auto"), ctx))
     asyncio.run(bot_module.cmd_stop(update, ctx))
     assert not db.get_value("panel_123") and not db.get_value("auto_123")
+    db.close()
+
+
+def test_dtek_telegram(monkeypatch):
+    db = Storage(":memory:")
+    update = _update(123)
+    ctx = _context(db, None)
+    ctx.args = ["4,2"]
+    refresh = AsyncMock()
+    monkeypatch.setattr(bot_module.dtek, "refresh", refresh)
+    asyncio.run(bot_module.cmd_dtek(_update(789), ctx))
+    refresh.assert_not_awaited()
+    asyncio.run(bot_module.cmd_dtek(update, ctx))
+    assert db.get_value("dtek_group_123") == "4.2"
+    assert "4.2" in update.message.reply_text.await_args.args[0]
+    ctx.args = ["7.1"]
+    asyncio.run(bot_module.cmd_dtek(update, ctx))
+    refresh.assert_awaited_once()
     db.close()
