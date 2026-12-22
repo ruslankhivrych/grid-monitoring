@@ -1,6 +1,6 @@
 python-telegram-bot[job-queue]==22.8
 cryptography==50.0.1
 httpx==0.28.1
-tzdata==2026.3
+tzdata==2026.6
 matplotlib==3.11.1
 pymodbus==3.16.3
