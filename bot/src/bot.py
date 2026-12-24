@@ -22,6 +22,7 @@ from telegram.ext import (
 
 import charge
 import dtek
+import dtek_chart
 import panel
 from billing import costs, integrate
 from config import Config, load_config
@@ -587,7 +588,7 @@ async def on_panel(update, context):
     await query.answer()
     send = query.message.reply_text
     if action == "dtekview":
-        return await send_dtek(send, db, chat)
+        return await send_dtek(query.message, db, chat)
     if action == "charts":
         return await _send_charts(query.message, db)
     if action == "battery":
@@ -599,6 +600,9 @@ async def on_panel(update, context):
                           reply_markup=report_keyboard(db, chat))
     if action in panel.CATEGORIES or action == "auto":
         panel.toggle(db, chat, action)
+        if action == "revisions":
+            db.reset_revisions(chat)
+            dtek_chart.changes(db, cfg, _utc_now())
         if action == "dtek":
             dtek.reminders(db, cfg, _utc_now())
     elif action in ("settings", "back"):
@@ -627,12 +631,26 @@ async def panel_job(context):
             log.warning("panel edit failed: %s", type(exc).__name__)
 
 
-async def send_dtek(send, db, chat):
+async def send_dtek(message, db, chat):
     await dtek.refresh(db, _utc_now())
     now = _utc_now()
     dtek.reminders(db, cfg, now)
-    await send(dtek.describe(db, cfg, chat, now) +
-               "\nЗмінити чергу: /dtek 4.2\n" + dtek.URL, disable_web_page_preview=True)
+    dtek_chart.changes(db, cfg, now)
+    group = dtek.group_for(db, cfg, chat)
+    data = dtek.for_group(dtek.cached(db, now), group, now)
+    text = dtek.describe(db, cfg, chat, now) + "\nЗмінити чергу: /dtek 4.2\n" + dtek.URL
+    if data:
+        view = dtek_chart.days(db, cfg, now, data, group)
+        try:
+            with await asyncio.to_thread(dtek_chart.render, view, group, now, data) as photo:
+                await message.reply_photo(photo=photo, caption=text if len(text)<960 else None)
+            if len(text)<960:
+                return
+        except Exception as exc:
+            log.warning("DTEK chart failed: %s", type(exc).__name__)
+            text = "\n".join(f"{label} · {dtek_chart.ranges(day)}" for label,day in
+                             zip(("Сьогодні","Завтра"),view)) + "\n" + text
+    await message.reply_text(text, disable_web_page_preview=True)
 
 
 async def cmd_charge(update, context):
@@ -655,14 +673,17 @@ async def cmd_dtek(update, context):
         if group not in dtek.GROUPS or len(args) != 1:
             await update.message.reply_text("Вкажіть чергу від 1.1 до 6.2, наприклад /dtek 4.2")
             return
+        if group != dtek.group_for(db, cfg, chat):
+            db.reset_revisions(chat)
         db.set_value(f"dtek_group_{chat}", group)
-    await send_dtek(update.message.reply_text, db, chat)
+    await send_dtek(update.message, db, chat)
 
 
 async def dtek_job(context):
     db = _storage(context)
     if cfg.allowed_chat_ids:
         await dtek.refresh(db, _utc_now())
+        dtek_chart.changes(db, cfg, _utc_now())
         dtek.reminders(db, cfg, _utc_now())
 
 
@@ -886,7 +907,7 @@ def main() -> None:
     app.add_handler(CommandHandler("dashboard", cmd_dashboard))
     app.add_handler(CommandHandler("settings", cmd_settings))
     app.add_handler(CallbackQueryHandler(
-        on_panel, pattern=r"^panel:(dtek|dtekview|refresh|auto|settings|back|charts|battery|cost|report|grid|connection|alerts|reports|soc)$"
+        on_panel, pattern=r"^panel:(revisions|dtek|dtekview|refresh|auto|settings|back|charts|battery|cost|report|grid|connection|alerts|reports|soc)$"
     ))
     app.add_handler(CommandHandler("menu", cmd_menu))
     app.add_handler(CommandHandler("refresh", cmd_refresh))

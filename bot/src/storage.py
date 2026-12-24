@@ -79,6 +79,7 @@ class Storage:
                 "pending_notifications": {
                     "next_retry_at": "INTEGER NOT NULL DEFAULT 0",
                     "last_error": "TEXT", "failed_at": "INTEGER", "dtek_expires": "INTEGER",
+                    "revision_end": "INTEGER",
                 },
             }.items():
                 existing = {row[1] for row in self._db.execute(f"PRAGMA table_info({table})")}
@@ -180,6 +181,19 @@ class Storage:
         self._commit()
         return cursor.rowcount
 
+    def queue_revision(self, chat, message, end):
+        with self.transaction():
+            self._db.execute("DELETE FROM pending_notifications WHERE chat_id=? AND revision_end=?",
+                             (chat, end))
+            self._db.execute("INSERT INTO pending_notifications(chat_id,text,revision_end) VALUES(?,?,?)",
+                             (chat, message, end))
+
+    def reset_revisions(self, chat):
+        with self.transaction():
+            self._db.execute("DELETE FROM pending_notifications WHERE chat_id=? AND revision_end IS NOT NULL",
+                             (chat,))
+            self._db.execute("DELETE FROM kv WHERE key=?", (f"dtek_history_{chat}",))
+
     def queue_for_chat(self, chat, message, expires=None):
         self._db.execute("INSERT INTO pending_notifications(chat_id,text,dtek_expires) VALUES(?,?,?)",
                          (chat, message, expires))
@@ -187,8 +201,9 @@ class Storage:
 
     def still_pending(self, notification_id, now):
         return self._db.execute(
-            "SELECT 1 FROM pending_notifications WHERE id=? AND (dtek_expires IS NULL OR dtek_expires>?)",
-            (notification_id, now)).fetchone() is not None
+            "SELECT 1 FROM pending_notifications WHERE id=? AND (dtek_expires IS NULL OR dtek_expires>?) "
+            "AND (revision_end IS NULL OR revision_end>?)",
+            (notification_id, now, now)).fetchone() is not None
 
     def open_outage(self) -> Outage | None:
         row = self._db.execute(
@@ -298,6 +313,7 @@ class Storage:
 
     def remove_subscriber(self, chat_id: int) -> None:
         with self.transaction():
+            self.reset_revisions(chat_id)
             self._db.execute("DELETE FROM kv WHERE key IN (?,?,?,?)",
                              (f"reports_{chat_id}", f"panel_{chat_id}",
                               f"auto_{chat_id}", f"settings_{chat_id}"))
@@ -336,7 +352,7 @@ class Storage:
         self._commit()
 
     def ready_notifications(self, now: int) -> list[tuple]:
-        self._db.execute("DELETE FROM pending_notifications WHERE dtek_expires<=?", (now,))
+        self._db.execute("DELETE FROM pending_notifications WHERE dtek_expires<=? OR revision_end<=?", (now,now))
         self._commit()
         return self._db.execute(
             """SELECT id, chat_id, text, attempts FROM pending_notifications AS n

@@ -720,3 +720,27 @@ def test_dtek_telegram(monkeypatch):
     asyncio.run(bot_module.cmd_dtek(update, ctx))
     refresh.assert_awaited_once()
     db.close()
+
+
+@pytest.mark.parametrize("fail", [False,True])
+def test_dtek_photo_and_text_fallback(monkeypatch, fail):
+    import json
+    from test_dtek import NOW, page
+    db = Storage(":memory:")
+    db.set_value("dtek_cache", json.dumps(bot_module.dtek.parse_page(page({1:"no",9:"no"}), NOW)))
+    monkeypatch.setattr(bot_module, "_utc_now", lambda: NOW)
+    monkeypatch.setattr(bot_module.dtek, "refresh", AsyncMock())
+    update = _update(123)
+    async def photo(photo,caption):
+        assert photo.read(8) == b"\x89PNG\r\n\x1a\n"
+        assert "08:00" in caption
+        if fail:
+            raise RuntimeError
+    update.message.reply_photo = AsyncMock(side_effect=photo)
+    asyncio.run(bot_module.cmd_dtek(update,_context(db,None)))
+    update.message.reply_photo.assert_awaited_once()
+    if fail:
+        assert "00:00–01:00" in update.message.reply_text.await_args.args[0]
+    else:
+        update.message.reply_text.assert_not_awaited()
+    db.close()

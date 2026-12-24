@@ -3,6 +3,7 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
 CATEGORIES = {
     "dtek": "ДТЕК за 30 хв",
+    "revisions": "Зміни графіка ДТЕК",
     "grid": "Мережа",
     "soc": "Пороги заряду",
     "connection": "Зв’язок",
