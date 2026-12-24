@@ -110,7 +110,11 @@ def test_soc_only_during_outage(db):
 
 
 def test_cache_limits_fetches(monkeypatch, db):
-    get = AsyncMock(return_value=SimpleNamespace(text=page({}),raise_for_status=lambda:None))
+    fact = json.loads(page({}).split(" = ")[1].split("<")[0])
+    for rows in fact["data"].values():
+        rows.update({"GPV"+g: rows["GPV4.2"] for g in dtek.GROUPS})
+    html = "DisconSchedule.fact = " + json.dumps(fact)
+    get = AsyncMock(return_value=SimpleNamespace(text=html,raise_for_status=lambda:None))
     monkeypatch.setattr(dtek.httpx.AsyncClient,"get",get)
     for _ in range(2):
         asyncio.run(dtek.refresh(db, NOW))
@@ -130,3 +134,51 @@ def test_stale_cache_removes_unsent_only(db):
     assert len(db.pending_notifications()) == 2
     dtek.reminders(db, CFG, NOW+timedelta(minutes=16))
     assert [r[2] for r in db.pending_notifications()] == ["regular"]
+
+
+def mirror():
+    return dict(regionId="kyiv-region", lastUpdated=NOW.isoformat(), lastUpdateStatus={"ok":True},
+                fact=json.loads(page({9:"no",10:"first"}).split(" = ")[1].split("<")[0]))
+
+
+@pytest.mark.parametrize("primary", ["<html>NOINDEX</html>", page({}).replace("GPV4.2","GPV1.1"),
+                                     dtek.httpx.ReadTimeout("timeout")])
+def test_backup_42(monkeypatch, db, primary):
+    db.set_value("dtek_cache", "null")
+    if isinstance(primary, str):
+        primary = SimpleNamespace(text=primary, raise_for_status=lambda:None)
+    get = AsyncMock(side_effect=[primary, SimpleNamespace(json=mirror, raise_for_status=lambda:None)])
+    monkeypatch.setattr(dtek.httpx.AsyncClient,"get",get)
+    asyncio.run(dtek.refresh(db, NOW))
+    assert [c.args[0] for c in get.await_args_list] == [dtek.URL,dtek.MIRROR]
+    text = dtek.describe(db, CFG, 1, NOW)
+    assert "08:00–09:30" in text and "Резервне" in text
+    dtek.reminders(db, CFG, NOW)
+    assert len(db.pending_notifications()) == 1
+    db.set_value("dtek_group_1","1.1")
+    assert "08:00" not in dtek.describe(db, CFG, 1, NOW)
+
+
+@pytest.mark.parametrize("change", [
+    {"regionId":"kyiv"}, {"lastUpdated":(NOW-timedelta(days=2)).isoformat()},
+    {"lastUpdateStatus":{"ok":False}}, {"lastUpdated":"invalid"},
+    {"fact":{"data":{}}}, {"lastUpdated":(NOW+timedelta(hours=1)).isoformat()},
+])
+def test_invalid_backup(change):
+    with pytest.raises(ValueError):
+        dtek.parse_mirror({**mirror(), **change}, NOW)
+
+
+def test_incomplete_backup():
+    payload = mirror()
+    next(iter(payload["fact"]["data"].values()))["GPV4.2"].pop("24")
+    with pytest.raises(ValueError):
+        dtek.parse_mirror(payload,NOW)
+
+
+def test_both_unavailable(monkeypatch,db):
+    get = AsyncMock(side_effect=dtek.httpx.ReadTimeout("timeout"))
+    monkeypatch.setattr(dtek.httpx.AsyncClient,"get",get)
+    asyncio.run(dtek.refresh(db,NOW))
+    assert "08:00" in dtek.describe(db, CFG, 1, NOW)
+    assert "недоступний" in dtek.describe(db, CFG, 1, NOW+timedelta(minutes=16))

@@ -10,6 +10,7 @@ from monitoring import format_duration
 
 ZONE = ZoneInfo("Europe/Kyiv")
 URL = "https://www.dtek-krem.com.ua/ua/shutdowns"
+MIRROR = "https://raw.githubusercontent.com/uapowerguardkit/outage-data-ua/main/data/kyiv-region.json"
 GROUPS = tuple(f"{i}.{j}" for i in range(1, 7) for j in (1, 2))
 SLOTS = {"yes": (False, False), "no": (True, True),
          "first": (True, False), "second": (False, True)}
@@ -20,6 +21,22 @@ def parse_page(html, now):
     if not match:
         raise ValueError("Missing DTEK factual schedule")
     fact, _ = json.JSONDecoder().raw_decode(html, match.end())
+    return parse_fact(fact, now)
+
+
+def parse_mirror(payload, now):
+    if payload["regionId"] != "kyiv-region" or payload["lastUpdateStatus"]["ok"] is not True:
+        raise ValueError("Invalid regional feed")
+    published = datetime.fromisoformat(payload["lastUpdated"])
+    if published.tzinfo is None or not -300 <= now.timestamp()-published.timestamp() <= 86400:
+        raise ValueError("Expired regional feed")
+    data = parse_fact(payload["fact"], now)
+    data["mirror"] = True
+    data["published"] = int(published.timestamp())
+    return data
+
+
+def parse_fact(fact, now):
     today = now.astimezone(ZONE).date()
     days = {}
     for key, rows in fact["data"].items():
@@ -44,15 +61,29 @@ async def refresh(db, now):
     if 0 <= ts-int(db.get_value("dtek_attempt") or 0) < 240:
         return
     db.set_value("dtek_attempt", ts)
-    try:
-        async with httpx.AsyncClient(timeout=12) as client:
-            response = await client.get(URL)
-            response.raise_for_status()
-            data = parse_page(response.text, now)
-    except (httpx.HTTPError, KeyError, TypeError, ValueError, AttributeError, OverflowError, OSError) as exc:
-        logging.warning("DTEK unavailable: %s", type(exc).__name__)
-        return
-    db.set_value("dtek_cache", json.dumps(data))
+    today = now.astimezone(ZONE).date().isoformat()
+    primary = None
+    async with httpx.AsyncClient(timeout=12) as client:
+        for url in (URL, MIRROR):
+            try:
+                response = await client.get(url)
+                response.raise_for_status()
+                if url == URL:
+                    primary = parse_page(response.text, now)
+                    if len(primary["days"].get(today, {})) == len(GROUPS):
+                        break
+                else:
+                    backup = parse_mirror(response.json(), now)
+                    if today in backup["days"] and not primary:
+                        primary = backup
+                    elif primary and today in backup["days"]:
+                        primary["backup"] = backup
+            except (httpx.HTTPError, KeyError, TypeError, ValueError, AttributeError, OverflowError, OSError) as exc:
+                logging.info("Schedule unavailable at %s: %s", url, type(exc).__name__)
+    if primary:
+        db.set_value("dtek_cache", json.dumps(primary))
+    else:
+        logging.warning("No valid DTEK schedule from either source")
 
 
 def intervals(data, group, now):
@@ -135,13 +166,27 @@ def group_for(db, cfg, chat):
 
 def cached(db, now):
     data = json.loads(db.get_value("dtek_cache") or "null")
+    if data and data.get("mirror") and now.timestamp()-data["published"] > 86400:
+        return None
     if data and 0 <= now.timestamp()-data["at"] <= 900:
         return data
+
+
+def for_group(data, group, now):
+    if not data or "backup" not in data:
+        return data
+    day = now.astimezone(ZONE).date().isoformat()
+    backup = data["backup"]
+    if (group not in data["days"].get(day, {}) and group in backup["days"].get(day, {})
+            and now.timestamp()-backup["published"] <= 86400):
+        return backup
+    return data
 
 
 def describe(db, cfg, chat, now, compact=False):
     data = cached(db, now)
     group = group_for(db, cfg, chat)
+    data = for_group(data, group, now)
     header = f"🗓 ДТЕК · Київська область · {group}"
     if not data:
         return header + "\nАктуальний графік недоступний."
@@ -149,6 +194,8 @@ def describe(db, cfg, chat, now, compact=False):
     ts = int(now.timestamp())
     upcoming = [(a,b) for a,b in windows if b > ts]
     lines = [header]
+    if data.get("mirror"):
+        lines.append(f"Резервне джерело · UA Power Guard Kit · графік від {data['updated']}")
     if not known[0]:
         lines.append("Графік на сьогодні недоступний.")
     if not known[1] and not compact:
@@ -169,8 +216,9 @@ def describe(db, cfg, chat, now, compact=False):
     elif known[0]:
         lines.append("У доступному графіку більше немає планових відключень.")
     if not compact:
-        lines.append(f"ДТЕК оновив графік {data['updated']} · час київський.\n"
-                     "Оцінка за поточним зарядом. Графік може змінитися.")
+        if not data.get("mirror"):
+            lines.append(f"ДТЕК оновив графік {data['updated']}.")
+        lines.append("Час київський. Оцінка за поточним зарядом. Графік може змінитися.")
     return "\n".join(lines)
 
 
@@ -182,7 +230,8 @@ def reminders(db, cfg, now):
             group = group_for(db, cfg, chat)
             key = f"dtek_reminder_{chat}"
             enabled = chat in cfg.allowed_chat_ids and db.enabled(chat, "dtek")
-            windows = intervals(data, group, now)[0] if data and enabled else []
+            schedule = for_group(data, group, now)
+            windows = intervals(schedule, group, now)[0] if schedule and enabled else []
             event = next(((a,b) for a,b in windows if 0 < a-ts <= 1800), None)
             previous = db.get_value(key)
             marker = f"{group}/{event[0]}/{event[1]}" if event else ""
