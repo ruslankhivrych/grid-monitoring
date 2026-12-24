@@ -34,8 +34,10 @@ def forecast(rows, limits, max_gap):
     return Estimate(int(3600 * wh / avg), avg, wh, charging)
 
 
-def history_runtime(db, rows, limits, gap):
-    if limits.capacity_wh or not limits.history or not rows or rows[-1][1] is None:
+def history_runtime(db, rows, limits, gap, *, efficiency=None):
+    if not rows or rows[-1][1] is None:
+        return None
+    if limits.capacity_wh and not efficiency or not limits.capacity_wh and not limits.history:
         return None
     span = energy = intervals = 0
     for a,b in reversed(list(zip(rows,rows[1:]))):
@@ -47,7 +49,8 @@ def history_runtime(db, rows, limits, gap):
         energy += dt*(a[3]+b[3])/2
     if span<900 or energy/span<10 or intervals<2:
         return None
-    capacity = db.empirical_wh(rows[-1][0],gap)
+    capacity = (limits.capacity_wh*efficiency/100 if limits.capacity_wh
+                else db.empirical_wh(rows[-1][0],gap))
     if not capacity:
         return None
     watts = energy/span

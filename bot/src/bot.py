@@ -369,16 +369,20 @@ def _projection(storage, s):
     if not rows or rows[-1][0] != ts:
         rows.append((ts, s.soc, s.batt_power, s.load_power, s.is_present))
     estimate = forecast(rows, cfg.limits, cfg.stale_after_minutes * 60)
-    if not estimate:
-        learned = history_runtime(storage, rows, cfg.limits, cfg.stale_after_minutes*60)
+    backup = ""
+    if not estimate or estimate.charging:
+        learned = history_runtime(storage, rows, cfg.limits, cfg.stale_after_minutes*60,
+                                  efficiency=cfg.dtek_efficiency)
         if learned:
-            return (f"\n⏳ Без мережі до резерву {cfg.limits.reserve}% ≈ {format_duration(learned.seconds)}"
-                    f"\nЗа історією відключень · навантаження {learned.watts:.0f} Вт")
-        return ""
+            basis = f"ККД {cfg.dtek_efficiency}%" if cfg.limits.capacity_wh else "За історією відключень"
+            backup = (f"\n⏳ Без мережі до резерву {cfg.limits.reserve}% ≈ {format_duration(learned.seconds)}"
+                      f"\n{basis} · навантаження {learned.watts:.0f} Вт")
+    if not estimate:
+        return backup
     target = "100%" if estimate.charging else f"резерву {cfg.limits.reserve}%"
     return (
         f"\n⏳ До {target} ≈ {format_duration(estimate.seconds)}"
-        f" від часу виміру\n{estimate.wh:.0f} Вт·год · у середньому {estimate.watts:.0f} Вт"
+        f" від часу виміру\n{estimate.wh:.0f} Вт·год · у середньому {estimate.watts:.0f} Вт{backup}"
     )
 
 

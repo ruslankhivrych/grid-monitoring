@@ -2,6 +2,7 @@
 from datetime import datetime
 import json
 import logging
+from fsolar import _snapshot_timestamp
 
 
 def number(value, unit=""):
@@ -31,11 +32,11 @@ def events(records, zone):
     translations = {"Abnormal Mains Power Supply":"Порушення живлення від мережі",
                     "BMS Communication Missed Warning":"Втрачено зв’язок із BMS"}
     for row in records:
-        try:
-            ts = int(row["dataTime"]) // 1000
-            when = datetime.fromtimestamp(ts, zone)
-        except (TypeError, KeyError, ValueError, OverflowError, OSError):
+        stamp = _snapshot_timestamp(row, zone)
+        if stamp is None:
             continue
+        ts = int(stamp.timestamp())
+        when = stamp.astimezone(zone)
         code = str(row.get("warnCode") or "—")[:15]
         name = str(row.get("warringName") or "Подія інвертора")[:100]
         result[f"{ts}:{code}"] = f"{when:%d.%m %H:%M} · {code} · {translations.get(name,name)}"

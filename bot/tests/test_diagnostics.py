@@ -40,6 +40,19 @@ def test_live_shape(db):
     assert db._db.execute("SELECT inverter_max,temp_max,bms,soh,cycles,input_w FROM telemetry").fetchone() == (61,26,1,None,None,1075)
 
 
+def test_alarm_time_matches_device_display():
+    from diagnostics import events
+    records = events([dict(dataTime=1797221455000, dataTimeStr="2026-12-14 12:10",
+                           timeZone="UTC+02:00", warnCode="4")], dtek.ZONE)
+    assert "14.12 12:10" in next(iter(records.values()))
+
+
+def test_nominal_capacity_while_charging(db):
+    rows = [(TS-i*300,80,500,900,True) for i in range(4,-1,-1)]
+    estimate = history_runtime(db,rows,Limits(capacity_wh=15000),900,efficiency=90)
+    assert estimate.seconds == 9*3600
+
+
 @pytest.mark.parametrize("raw,expected", [
     (dict(emsSoh=98,batCycleIndex=35),(98,35)),
     (dict(emsSoh=0,battSoh=90,batCycleIndex=0),(90,0)),
