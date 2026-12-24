@@ -744,3 +744,36 @@ def test_dtek_photo_and_text_fallback(monkeypatch, fail):
     else:
         update.message.reply_text.assert_not_awaited()
     db.close()
+
+@pytest.mark.parametrize("subscribed", [True, False])
+def test_compact_menu(subscribed):
+    kb = bot_module._menu_kb(subscribed)
+    assert [[button.text for button in row] for row in kb.keyboard] == [
+        ["🏠 Панель", "📊 Споживання"],
+        ["⚡ Відключення", "🔕 Відписатись" if subscribed else "🔔 Підписатись"],
+    ]
+
+
+def test_outages_button_includes_history(monkeypatch):
+    monkeypatch.setattr(bot_module, "cfg", replace(bot_module.cfg, allowed_chat_ids={123}))
+    db = Storage(":memory:")
+    update = _update(123, bot_module.BTN_OUTAGES)
+    asyncio.run(bot_module.on_text(update, _context(db, FakeTelegramBot())))
+    update.message.reply_text.assert_awaited_once()
+    text = update.message.reply_text.await_args.args[0]
+    assert "Статистика відключень" in text
+    assert bot_module._fmt_history([]) in text
+    db.close()
+
+
+def test_panel_button_opens_at_bottom(monkeypatch):
+    monkeypatch.setattr(bot_module, "cfg", replace(bot_module.cfg, allowed_chat_ids={123}))
+    monkeypatch.setattr(bot_module, "_cache", lambda: SimpleNamespace(read=AsyncMock()))
+    monkeypatch.setattr(bot_module, "_panel_content", lambda db, chat: {"text": "panel"})
+    db = Storage(":memory:")
+    db.set_value("panel_123", "42")
+    update = _update(123, bot_module.BTN_PANEL)
+    update.message.reply_text.return_value = SimpleNamespace(message_id=77)
+    asyncio.run(bot_module.on_text(update, _context(db, FakeTelegramBot())))
+    assert db.get_value("panel_123") == "77"
+    db.close()

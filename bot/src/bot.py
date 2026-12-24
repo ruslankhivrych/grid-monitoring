@@ -109,8 +109,7 @@ BTN_UNSUBSCRIBE = "🔕 Відписатись"
 def _menu_kb(subscribed: bool) -> ReplyKeyboardMarkup:
     toggle = BTN_UNSUBSCRIBE if subscribed else BTN_SUBSCRIBE
     return ReplyKeyboardMarkup(
-        [[BTN_PANEL], [BTN_STATUS, BTN_REFRESH], [BTN_BATTERY, BTN_STATS],
-         [BTN_CHARTS, BTN_REPORT], [BTN_OUTAGES, BTN_HISTORY], [BTN_COST, toggle]],
+        [[BTN_PANEL, BTN_STATS], [BTN_OUTAGES, toggle]],
         resize_keyboard=True,
         is_persistent=True,
     )
@@ -437,7 +436,7 @@ async def cmd_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not _allowed(update):
         return
     subscribed = update.effective_chat.id in _storage(context).subscribers()
-    await update.message.reply_text("Меню:", reply_markup=_menu_kb(subscribed))
+    await update.message.reply_text("🏠 На панелі є стан мережі, батарея, ДТЕК, графіки, витрати й звіти.", reply_markup=_menu_kb(subscribed))
 
 
 async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -462,7 +461,10 @@ async def cmd_history(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
 async def cmd_outages(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if _allowed(update):
-        await update.message.reply_text(_fmt_outages(_storage(context)))
+        db = _storage(context)
+        await update.message.reply_text(
+            _fmt_outages(db) + "\n\n" + _fmt_history(db.recent_events())
+        )
 
 
 def report_keyboard(db, chat):
@@ -555,7 +557,7 @@ async def _edit_panel(context, db, chat, message_id, *, automatic=False):
     return True
 
 
-async def _open_panel(update, context, settings):
+async def _open_panel(update, context, settings, *, new_message=False):
     if not _allowed(update):
         return
     db = _storage(context)
@@ -567,14 +569,14 @@ async def _open_panel(update, context, settings):
             log.warning("panel read failed: %s", type(exc).__name__)
     db.set_value(f"settings_{chat}", int(settings))
     previous = db.get_value(f"panel_{chat}")
-    if previous and await _edit_panel(context, db, chat, int(previous)):
+    if previous and not new_message and await _edit_panel(context, db, chat, int(previous)):
         return
     sent = await update.message.reply_text(**_panel_content(db, chat))
     db.set_value(f"panel_{chat}", sent.message_id)
 
 
 async def cmd_dashboard(update, context):
-    await _open_panel(update, context, False)
+    await _open_panel(update, context, False, new_message=update.message.text == BTN_PANEL)
 
 
 async def cmd_settings(update, context):
@@ -769,7 +771,8 @@ async def report_job(context):
 
 async def cmd_charts(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if _allowed(update):
-        period = context.args[0].lower() if context.args else "day"
+        args = getattr(context, "args", None)
+        period = args[0].lower() if args else "day"
         await _send_charts(update.message, _storage(context), period)
 
 
@@ -795,36 +798,16 @@ async def cmd_stop(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not _allowed(update):
         return
-    storage = _storage(context)
-    chat_id = update.effective_chat.id
-    text = update.message.text
-
-    if text == BTN_PANEL:
-        await cmd_dashboard(update, context)
-    elif text == BTN_COST:
-        await cmd_cost(update, context)
-    elif text == BTN_REPORT:
-        await cmd_report(update, context)
-    elif text == BTN_REFRESH:
-        await cmd_refresh(update, context)
-    elif text == BTN_STATUS:
-        await _send_snapshot(update.message.reply_text, _fmt_status)
-    elif text == BTN_BATTERY:
-        await _send_snapshot(update.message.reply_text, _fmt_battery, _storage(context))
-    elif text == BTN_STATS:
-        await _send_snapshot(update.message.reply_text, _fmt_stats)
-    elif text == BTN_HISTORY:
-        await update.message.reply_text(_fmt_history(storage.recent_events()))
-    elif text == BTN_OUTAGES:
-        await update.message.reply_text(_fmt_outages(storage))
-    elif text == BTN_CHARTS:
-        await _send_charts(update.message, storage)
-    elif text == BTN_SUBSCRIBE:
-        storage.add_subscriber(chat_id)
-        await update.message.reply_text("🔔 Підписано.", reply_markup=_menu_kb(True))
-    elif text == BTN_UNSUBSCRIBE:
-        storage.remove_subscriber(chat_id)
-        await update.message.reply_text("🔕 Відписано.", reply_markup=_menu_kb(False))
+    # Keep buttons from older Telegram keyboards working after upgrades.
+    handler = {
+        BTN_PANEL: cmd_dashboard, BTN_STATS: cmd_stats, BTN_OUTAGES: cmd_outages,
+        BTN_SUBSCRIBE: cmd_start, BTN_UNSUBSCRIBE: cmd_stop,
+        BTN_COST: cmd_cost, BTN_REPORT: cmd_report, BTN_REFRESH: cmd_refresh,
+        BTN_STATUS: cmd_status, BTN_BATTERY: cmd_battery, BTN_HISTORY: cmd_history,
+        BTN_CHARTS: cmd_charts,
+    }.get(update.message.text)
+    if handler:
+        await handler(update, context)
 
 
 # --- фоновий поллер ---
