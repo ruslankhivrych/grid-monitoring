@@ -22,7 +22,7 @@ jobs:
       - name: Verify dependency graph
         run: pip check
       - name: Audit dependencies
-        run: pip-audit -r deploy/windows/requirements.txt
+        run: python bot/ci/audit_dependencies.py
       - name: Syntax check
         run: python -m compileall bot/src
       - name: Run tests
