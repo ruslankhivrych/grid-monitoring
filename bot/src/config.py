@@ -17,6 +17,8 @@ class Limits:
     runtime_min: int = 60
     no_charge_min: int = 0
     switches: int = 2
+    inverter_c: int = 0
+    history: bool = False
 
 
 @dataclass(frozen=True)
@@ -115,6 +117,8 @@ def load_config() -> Config:
         runtime_min=setting("ALERT_RUNTIME_MIN", 60),
         no_charge_min=setting("ALERT_NO_CHARGE_MIN"),
         switches=setting("ALERT_OUTAGES", 2),
+        history=bool(setting("HISTORY_FORECAST", 0, 1)),
+        inverter_c=setting("ALERT_INVERTER_C", 0, 150),
     )
     if limits.max_v and limits.min_v >= limits.max_v:
         raise SystemExit("ALERT_MIN_V має бути менше ALERT_MAX_V")

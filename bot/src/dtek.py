@@ -117,6 +117,9 @@ def estimate(db, cfg, now, duration, ongoing=False, open_end=False):
     if not available:
         return "🔴 Заряд уже на рівні резерву або нижче."
     capacity = cfg.limits.capacity_wh
+    inferred = not capacity and cfg.limits.history
+    if inferred:
+        capacity = db.empirical_wh(ts,gap)
     if not ongoing and not rows[-1][4]:
         return "Мережа вже відсутня. До наступного відключення заряд може змінитися."
     if not capacity and not ongoing:
@@ -136,9 +139,9 @@ def estimate(db, cfg, now, duration, ongoing=False, open_end=False):
         watts = sum((a[0]-b[0])*(a[3]+b[3])/2 for a, b in zip(history, history[1:]))/span
         if watts < 10:
             return "Замале навантаження для прогнозу."
-        wh = capacity*available/100*cfg.dtek_efficiency/100
+        wh = capacity*available/100*(1 if inferred else cfg.dtek_efficiency/100)
         runtime = wh*3600/watts
-        detail = f"За {watts:.0f} Вт, ККД {cfg.dtek_efficiency}%"
+        detail = (f"За історією, {watts:.0f} Вт" if inferred else f"За {watts:.0f} Вт, ККД {cfg.dtek_efficiency}%")
         if runtime < duration and rows[-1][4]:
             cap = f"\nЦільове навантаження до {int(wh*3600/duration)} Вт."
     else:

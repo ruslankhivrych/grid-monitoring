@@ -23,13 +23,14 @@ from telegram.ext import (
 import charge
 import dtek
 import dtek_chart
+import diagnostics
 import panel
 from billing import costs, integrate
 from config import Config, load_config
 from charts import PERIODS, render_chart
 from detector import battery_direction
 from fsolar import FSolarClient, Snapshot
-from insights import forecast
+from insights import forecast, history_runtime
 from monitoring import format_duration, is_fresh, process_observation
 from reports import report, queue_reports
 from storage import Outage, Storage
@@ -161,6 +162,7 @@ def _fmt_battery(s: Snapshot) -> str:
         f"Напруга: {volt} · Струм: {curr}",
         flow,
         f"Навантаження: {load}",
+        f"SOH · {diagnostics.number(s.soh, '%')}   Цикли · {diagnostics.number(s.cycles)}",
         f"Оновлено: {_local_time(s.timestamp)}",
     ]
     return "\n".join(line for line in lines if line) + _freshness_warning(s)
@@ -360,7 +362,7 @@ def _cache():
 
 
 def _projection(storage, s):
-    if not cfg.limits.capacity_wh or not is_fresh(s.timestamp, _utc_now(), cfg.stale_after_minutes):
+    if not is_fresh(s.timestamp, _utc_now(), cfg.stale_after_minutes):
         return ""
     ts = int(s.timestamp.timestamp())
     rows = storage.recent_samples(ts)
@@ -368,6 +370,10 @@ def _projection(storage, s):
         rows.append((ts, s.soc, s.batt_power, s.load_power, s.is_present))
     estimate = forecast(rows, cfg.limits, cfg.stale_after_minutes * 60)
     if not estimate:
+        learned = history_runtime(storage, rows, cfg.limits, cfg.stale_after_minutes*60)
+        if learned:
+            return (f"\n⏳ Без мережі до резерву {cfg.limits.reserve}% ≈ {format_duration(learned.seconds)}"
+                    f"\nЗа історією відключень · навантаження {learned.watts:.0f} Вт")
         return ""
     target = "100%" if estimate.charging else f"резерву {cfg.limits.reserve}%"
     return (
@@ -515,7 +521,8 @@ def _panel_content(db, chat):
             f"{_soc_bar(s.soc)}\n{direction} · {power}{projection}\n\n"
             f"🏡 Навантаження · {_fmt_power(s.load_power)}\n"
             f"{_panel_energy(db, s, now)}\n"
-            f"Імпорт · {_fmt_power(s.grid_import_w)}\n\n💰 {bill}"
+            f"Імпорт ≈ {_fmt_power(s.grid_import_w)}\n"
+            f"🌡 Інвертор · {diagnostics.number(s.inverter_max, ' °C')} · /device\n\n💰 {bill}"
         )
     if not panel.active(db, chat, "settings") and dtek.cached(db, _utc_now()):
         text += "\n\n" + dtek.describe(db, cfg, chat, _utc_now(), True)
@@ -587,6 +594,10 @@ async def on_panel(update, context):
         return
     await query.answer()
     send = query.message.reply_text
+    if action == "device":
+        return await _send_snapshot(send, _fmt_device)
+    if action == "alarmlog":
+        return await send(diagnostics.history(db,TZ))
     if action == "dtekview":
         return await send_dtek(query.message, db, chat)
     if action == "charts":
@@ -651,6 +662,29 @@ async def send_dtek(message, db, chat):
             text = "\n".join(f"{label} · {dtek_chart.ranges(day)}" for label,day in
                              zip(("Сьогодні","Завтра"),view)) + "\n" + text
     await message.reply_text(text, disable_web_page_preview=True)
+
+
+def _fmt_device(s):
+    control = "ліміт через /charge" if cfg.control else "запис вимкнено"
+    return diagnostics.details(s) + f"\nКерування · {control}\nОновлено: {_local_time(s.timestamp)}" + _freshness_warning(s)
+
+
+async def cmd_device(update, context):
+    if _allowed(update):
+        await _send_snapshot(update.message.reply_text, _fmt_device)
+
+
+async def alarm_job(context):
+    cloud = getattr(client, "fallback", client)
+    await diagnostics.sync(_storage(context), cloud, _utc_now(), TZ)
+
+
+async def cmd_alarms(update, context):
+    if _allowed(update):
+        db = _storage(context)
+        if not db.get_value("fs_alarm_sync"):
+            await alarm_job(context)
+        await update.message.reply_text(diagnostics.history(db,TZ))
 
 
 async def cmd_charge(update, context):
@@ -901,13 +935,15 @@ def main() -> None:
         app.bot_data["dashboard"] = start_dashboard(cfg, TZ)
 
     app.add_handler(CommandHandler("start", cmd_start))
+    app.add_handler(CommandHandler("device", cmd_device))
+    app.add_handler(CommandHandler("alarms", cmd_alarms))
     app.add_handler(CommandHandler("charge", cmd_charge))
     app.add_handler(CallbackQueryHandler(on_charge, pattern=r"^charge:(?:[0-9]+:[0-9]+|(?:yes|no):[a-f0-9]{16})$"))
     app.add_handler(CommandHandler("dtek", cmd_dtek))
     app.add_handler(CommandHandler("dashboard", cmd_dashboard))
     app.add_handler(CommandHandler("settings", cmd_settings))
     app.add_handler(CallbackQueryHandler(
-        on_panel, pattern=r"^panel:(revisions|dtek|dtekview|refresh|auto|settings|back|charts|battery|cost|report|grid|connection|alerts|reports|soc)$"
+        on_panel, pattern=r"^panel:(device|alarmlog|alarms|revisions|dtek|dtekview|refresh|auto|settings|back|charts|battery|cost|report|grid|connection|alerts|reports|soc)$"
     ))
     app.add_handler(CommandHandler("menu", cmd_menu))
     app.add_handler(CommandHandler("refresh", cmd_refresh))
@@ -930,6 +966,8 @@ def main() -> None:
         first=timedelta(seconds=15),
         name="telemetry-poll",
     )
+    if cfg.source != "local":
+        app.job_queue.run_repeating(alarm_job, interval=300, first=35, name="fs-alarms")
     app.job_queue.run_repeating(dtek_job, interval=60, first=23, name="dtek")
     app.job_queue.run_repeating(panel_job, interval=60, first=30, name="telegram-panels")
     app.job_queue.run_repeating(report_job, interval=60, first=20, name="reports")

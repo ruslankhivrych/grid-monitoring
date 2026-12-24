@@ -28,7 +28,8 @@ def costs(db, cfg, now, compact=False):
     rows = db.meter_rows(start - cfg.stale_after_minutes * 60, end)
     day, night, covered = integrate(rows, start, end, cfg, now.tzinfo)
     if not covered:
-        return "Бракує вимірів імпорту з мережі для оцінки вартості."
+        return (f"Тариф · {cfg.day_rate:g} / {cfg.night_rate:g} грн за кВт·год. "
+                "Бракує вимірів імпорту з мережі для оцінки вартості.")
     total = day * cfg.day_rate + night * cfg.night_rate
     if compact:
         today = int(now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
@@ -43,4 +44,6 @@ def costs(db, cfg, now, compact=False):
         f"Ніч · {night:.2f} кВт·год × {cfg.night_rate:g} грн\n"
         f"Покриття від початку місяця · {covered/(end-start):.1%}\n"
         "Оцінка за поточними тарифами лише за виміряні інтервали."
+        + ("\nДжерело · потік AC інвертора, окремий лічильник не враховано."
+           if cfg.import_field == "acInPowerConvertion" else "")
     )

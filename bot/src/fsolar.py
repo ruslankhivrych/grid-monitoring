@@ -83,6 +83,23 @@ class Snapshot:
 
     grid_import_w: float | None = None
     source: str = "cloud"
+    model: str = ""
+    inverter_max: float | None = None
+    inverter_min: float | None = None
+    temp_max: float | None = None
+    soh: float | None = None
+    cycles: int | None = None
+    bms: bool | None = None
+    pv_w: float | None = None
+    generator_w: float | None = None
+    warning_count: int | None = None
+    wifi: float | None = None
+    ac_current: float | None = None
+    rated_kw: float | None = None
+    input_w: float | None = None
+    output_w: float | None = None
+    battery_type: str = ""
+    priority: str = ""
 
     @property
     def grid_known(self) -> bool:
@@ -179,7 +196,32 @@ def parse_snapshot(data: dict, *, device_timezone: tzinfo = timezone.utc) -> Sna
     if batt_power is None and batt_voltage is not None and batt_current is not None:
         batt_power = batt_voltage * batt_current
 
+    def bounded(key, low, high):
+        value = _to_float(data.get(key))
+        return value if value is not None and low <= value <= high else None
+
+    def count(key):
+        value = bounded(key, 0, 1000000)
+        return int(value) if value is not None and value.is_integer() else None
+
     return Snapshot(
+        model=str(data.get("deviceModel") or "")[:50],
+        inverter_max=bounded("devTempMax", -50, 150),
+        inverter_min=bounded("devTempMin", -50, 150),
+        temp_max=bounded("tempMax", -50, 150),
+        soh=bounded("emsSoh", 0.01, 100) or bounded("battSoh", 0.01, 100),
+        cycles=count("batCycleIndex"),
+        bms=data.get("bmsFlag") if type(data.get("bmsFlag")) is bool else None,
+        pv_w=bounded("pvTotalPower", 0, 1000000),
+        generator_w=bounded("genTotalPower", 0, 1000000),
+        warning_count=count("warningCount"),
+        wifi=bounded("wifiSignal", -120, -1),
+        ac_current=_to_float(data.get("acRInCurr")),
+        rated_kw=bounded("ratedPower", 0.01, 1000),
+        input_w=_to_float(data.get("acInPowerConvertion")),
+        output_w=_to_float(data.get("acTotalOutActPower")),
+        battery_type=str(data.get("batTyStr") or "")[:50],
+        priority=str(data.get("cSPriStr") or "")[:60],
         is_present=is_present,
         voltage=voltage,
         frequency=frequency,
@@ -279,7 +321,10 @@ class FSolarClient:
             "leftDate": from_ms, "rightDate": now_ms,
         }
         data = await self._post("/device/device_warring_list", body)
-        return (data or {}).get("dataList") or []
+        if not isinstance(data, dict) or not isinstance(data.get("dataList"), list):
+            raise FSolarError("Немає журналу подій")
+        return [item for item in data["dataList"] if isinstance(item, dict)
+                and item.get("deviceSn") == self.device_sn]
 
     # --- internals ---
 

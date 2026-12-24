@@ -19,6 +19,11 @@ class Outage:
     has_gaps: bool
 
 
+EXTRA_FIELDS = ("voltage", "frequency", "batt_power", "batt_voltage", "batt_current",
+                "grid_import_w", "inverter_min", "inverter_max", "temp_max", "soh", "cycles",
+                "bms", "pv_w", "generator_w", "warning_count", "wifi", "ac_current", "input_w", "output_w")
+
+
 class Storage:
     @classmethod
     def reader(cls, path):
@@ -74,7 +79,7 @@ class Storage:
             self._db.execute("BEGIN")
             for table, fields in {
                 "telemetry": {"source": "TEXT", **dict.fromkeys(
-                    ("voltage", "frequency", "batt_power", "batt_voltage", "batt_current", "grid_import_w"), "REAL"
+                    EXTRA_FIELDS, "REAL"
                 )},
                 "pending_notifications": {
                     "next_retry_at": "INTEGER NOT NULL DEFAULT 0",
@@ -133,13 +138,41 @@ class Storage:
             )
 
     def add_telemetry(self, ts, soc, load_power, present, snapshot=None) -> None:
-        extra = ("voltage", "frequency", "batt_power", "batt_voltage", "batt_current", "grid_import_w", "source")
+        extra = (*EXTRA_FIELDS, "source")
+        values = (ts, soc, load_power, int(present), *(getattr(snapshot, k, None) for k in extra))
         self._db.execute(
-            "INSERT OR IGNORE INTO telemetry(ts,soc,load_power,grid_present,"
-            "voltage,frequency,batt_power,batt_voltage,batt_current,grid_import_w,source) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-            (ts, soc, load_power, int(present), *(getattr(snapshot, k, None) for k in extra)),
-        )
+            f"INSERT OR IGNORE INTO telemetry(ts,soc,load_power,grid_present,{','.join(extra)}) "
+            f"VALUES({','.join('?' for _ in values)})", values)
         self._commit()
+
+    def empirical_wh(self, ts, gap):
+        """Lower quartile of observed AC Wh per full SOC range, not nameplate capacity."""
+        values = []
+        episodes = self._db.execute(
+            "SELECT started_at,ended_at,start_soc-end_soc FROM outages "
+            "WHERE start_known=1 AND has_gaps=0 AND start_soc-end_soc>=10 "
+            "AND ended_at<=? AND started_at>=? ORDER BY ended_at DESC LIMIT 30",
+            (ts, ts-90*86400))
+        for start,end,drop in episodes:
+            rows = self._db.execute(
+                "SELECT ts,load_power,soc,pv_w,generator_w,grid_present FROM telemetry "
+                "WHERE ts BETWEEN ? AND ? ORDER BY ts",(start,end)).fetchall()
+            if len(rows)<4 or rows[0][0]!=start or rows[-1][0]!=end:
+                continue
+            energy = 0
+            for a,b in zip(rows,rows[1:]):
+                dt = b[0]-a[0]
+                if (dt>gap or a[5] or a[1] is None or a[1]<0 or a[2] is None
+                        or b[2] is None or b[2]>a[2] or a[3] or a[4]):
+                    break
+                energy += a[1]*dt/3600
+            else:
+                if energy>0:
+                    values.append(energy*100/drop)
+        if len(values)<5:
+            return None
+        values.sort()
+        return int(values[len(values)//4])
 
     def recent_samples(self, ts: int) -> list[tuple]:
         return self._db.execute(

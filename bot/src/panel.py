@@ -7,6 +7,7 @@ CATEGORIES = {
     "grid": "Мережа",
     "soc": "Пороги заряду",
     "connection": "Зв’язок",
+    "alarms": "Події FSolar",
     "alerts": "Аварійні попередження",
     "reports": "Звіти о 08:00",
 }
@@ -43,6 +44,7 @@ def keyboard(db, chat):
             [button("🔋 Батарея", "battery"), button("💰 Витрати", "cost")],
             [button("📋 Звіти", "report"), button("⚙️ Сповіщення", "settings")],
             [button("🗓 Графік ДТЕК", "dtekview")],
+            [button("🔧 Інвертор", "device"), button("⚠️ Події FSolar", "alarmlog")],
             [button(auto, "auto")],
         ]
     return InlineKeyboardMarkup(rows)

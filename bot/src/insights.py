@@ -34,6 +34,27 @@ def forecast(rows, limits, max_gap):
     return Estimate(int(3600 * wh / avg), avg, wh, charging)
 
 
+def history_runtime(db, rows, limits, gap):
+    if limits.capacity_wh or not limits.history or not rows or rows[-1][1] is None:
+        return None
+    span = energy = intervals = 0
+    for a,b in reversed(list(zip(rows,rows[1:]))):
+        dt = b[0]-a[0]
+        if dt>gap or a[3] is None or b[3] is None or min(a[3],b[3])<0:
+            break
+        span += dt
+        intervals += 1
+        energy += dt*(a[3]+b[3])/2
+    if span<900 or energy/span<10 or intervals<2:
+        return None
+    capacity = db.empirical_wh(rows[-1][0],gap)
+    if not capacity:
+        return None
+    watts = energy/span
+    wh = capacity*max(0,rows[-1][1]-limits.reserve)/100
+    return Estimate(int(3600*wh/watts),watts,wh,False)
+
+
 def check_alerts(db, s, ts, limits, max_gap, gap):
     rows = db.recent_samples(ts)
     estimate = forecast(rows, limits, max_gap)
@@ -59,6 +80,10 @@ def check_alerts(db, s, ts, limits, max_gap, gap):
         elif not old or gap:
             db.set_value(state, start)
 
+    if limits.inverter_c:
+        hot = None if s.inverter_max is None else s.inverter_max >= limits.inverter_c
+        alert("temperature", hot, f"🌡 Інвертор · максимальна температура {s.inverter_max} °C")
+    alert("bms", None if s.bms is None else not s.bms, "⚠️ FSolar повідомляє про втрату зв’язку з BMS")
     if limits.load_w:
         alert("load", None if s.load_power is None else s.load_power >= limits.load_w,
               f"⚠️ Високе навантаження понад 5 хв · {s.load_power} Вт", 300)
@@ -72,7 +97,7 @@ def check_alerts(db, s, ts, limits, max_gap, gap):
         idle = None if missing else s.is_present and s.soc < 99 and s.batt_power <= DEAD
         alert("idle", idle, f"⚠️ Мережа є, заряджання немає вже {limits.no_charge_min} хв",
               limits.no_charge_min * 60)
-    if limits.drop_pct:
+    if limits.drop_pct and s.soc is not None:
         segment = []
         for row in reversed(rows):
             if row[1] is None or (segment and segment[-1][0] - row[0] > max_gap):
@@ -81,7 +106,9 @@ def check_alerts(db, s, ts, limits, max_gap, gap):
         drop = max((row[1] - s.soc for row in segment), default=0)
         alert("drop", drop >= limits.drop_pct if segment else None,
               f"🔻 Швидкий розряд · −{drop} в.п. за останні 30 хв")
-    if limits.runtime_min and limits.capacity_wh:
+    if limits.runtime_min and (limits.capacity_wh or limits.history):
+        if not limits.capacity_wh and not s.is_present:
+            estimate = history_runtime(db, rows, limits, max_gap)
         low = None
         if estimate:
             low = not estimate.charging and estimate.seconds < limits.runtime_min * 60
